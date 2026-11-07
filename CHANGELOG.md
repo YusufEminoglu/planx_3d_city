@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.2.3] - 2026-11-07
+
+- Realistic topographic relief coloring, anti-aliased contour lines, quick presets, and basemap export fixes
+
 ## [2.2.2] - 2026-10-28
 
 - Help opens the online guide on geophilo.com instead of a copy bundled in the plugin package; the plugin no longer ships documentation HTML.

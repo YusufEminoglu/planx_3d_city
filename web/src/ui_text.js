@@ -85,6 +85,7 @@ Object.assign(i18n.EN, {
   lblRoadColor: 'Road color', lblSidewalkColor: 'Sidewalk color', lblRoadStyle: 'Road texture', lblPavementStyle: 'Ground texture',
   lblHardscapeStyle: 'Hardscape texture', lblHardscapeHeight: 'Hardscape height',
   lblBuildingMode: 'Building mode', lblFacadeTextureScale: 'Facade scale', lblTerrainAnalysis: 'Topography view', lblAssetTheme: 'Asset theme',
+  lblTopoSection: 'Topography & Relief Examples', lblTopoContours: 'Contour lines', lblDemZScale: 'Elevation Z scale', lblRoiFeather: 'ROI edge feather (m)',
   lblTreeRenderMode: 'Tree render mode',
   lblTreeRandomize: 'Randomize trees', lblTreeVariantCount: 'Tree variant count', lblTreeHeightRandom: 'Tree height expression',
   lblXyzTiles: 'QGIS basemap texture', lblXyzUrl: 'XYZ URL template',

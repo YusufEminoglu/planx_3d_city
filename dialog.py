@@ -38,6 +38,7 @@ from qgis.core import (
     QgsCoordinateTransform,
     QgsMapLayerProxyModel,
     QgsProject,
+    QgsRasterLayer,
     QgsWkbTypes,
 )
 from qgis.gui import QgsMapLayerComboBox
@@ -47,6 +48,8 @@ from .exporter import (
     MODE_RASTER_TEXTURE,
     MODE_VECTOR,
     OPTIONAL_INPUTS,
+    TOPO_CONTOUR_MODES,
+    TOPOGRAPHY_VIEW_MODES,
     recommended_inputs_for_mode,
     required_inputs_for_mode,
     validate_inputs,
@@ -151,7 +154,11 @@ TREE_RENDER_MODE_OPTIONS = (
 AUTO_MATCH_ALIASES = {
     "dem": ("dem", "mydem", "elevation", "terrain", "dtm", "dsm"),
     "plan_texture": ("plan", "siteplan", "site plan", "masterplan", "texture"),
-    "basemap": ("basemap", "base map", "xyz", "tile", "tiles", "google", "osm", "openstreetmap", "satellite", "orthophoto"),
+    "basemap": (
+        "basemap", "base map", "topographic basemap", "xyz", "tile", "tiles",
+        "google", "osm", "openstreetmap", "opentopomap", "esri", "carto",
+        "satellite", "imagery", "orthophoto",
+    ),
     "roi": ("roi", "boundary", "study area", "study_area", "extent"),
     "roads": ("roads", "road", "streets", "street", "myroads"),
     "buildings": ("buildings", "building", "mybuildings"),
@@ -191,6 +198,47 @@ ATMOSPHERE_PRESET_OPTIONS = (
     "Overcast Soft Studio",
     "Night Lights & Glow",
     "Morning Mist",
+)
+
+QUICK_BASEMAP_PROVIDERS = (
+    (
+        "osm",
+        "+ OpenStreetMap",
+        "OpenStreetMap",
+        "type=xyz&url=https://tile.openstreetmap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png&zmax=19&zmin=0",
+    ),
+    (
+        "opentopo",
+        "+ OpenTopoMap",
+        "OpenTopoMap",
+        "type=xyz&url=https://tile.opentopomap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png&zmax=17&zmin=0",
+    ),
+    (
+        "esri_imagery",
+        "+ Esri Imagery",
+        "Esri World Imagery",
+        "type=xyz&url=https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/%7Bz%7D/%7By%7D/%7Bx%7D&zmax=19&zmin=0",
+    ),
+    (
+        "carto_light",
+        "+ Carto Light",
+        "CartoDB Positron",
+        "type=xyz&url=https://a.basemaps.cartocdn.com/light_all/%7Bz%7D/%7Bx%7D/%7By%7D.png&zmax=19&zmin=0",
+    ),
+)
+
+TOPOGRAPHY_MODE_OPTIONS = (
+    ("Auto", "Auto (Basemap / Siteplan if set, else Natural Hypsometric)"),
+    ("Texture", "Texture (Basemap / Siteplan / Surface)"),
+    ("Natural Hypsometric", "Natural Hypsometric (Physical Relief)"),
+    ("Mediterranean Relief", "Mediterranean Relief (Coastal-Limestone)"),
+    ("Anatolian Steppe", "Anatolian Steppe (Plateau-Ochre)"),
+    ("Alpine Relief", "Alpine Relief (Valley-to-Snow Crest)"),
+    ("Topographic Contours", "Topographic Contours (Cartographic Sheet)"),
+    ("Elevation tint", "Elevation Tint (Classic Hypsometric)"),
+    ("Slope tint", "Slope Degrees (0-45+ deg Steepness)"),
+    ("Aspect", "Aspect Compass (8-Direction Orientation)"),
+    ("Hillshade", "Analytical Multi-Sun Hillshade"),
 )
 
 
@@ -253,6 +301,15 @@ class PlanX3DCityDialog(QDialog):
             payload["asset_theme"] = self.asset_theme_combo.currentData() or "Modern Urban"
         if hasattr(self, "atmosphere_preset_combo"):
             payload["atmosphere_preset"] = self.atmosphere_preset_combo.currentText() or "Midday Sunlight Clean"
+        if hasattr(self, "topography_mode_combo"):
+            topo_val = self.topography_mode_combo.currentData() or "Auto"
+            payload["topography_mode"] = topo_val if topo_val in TOPOGRAPHY_VIEW_MODES else "Auto"
+        if hasattr(self, "topo_contours_combo"):
+            cnt_val = self.topo_contours_combo.currentData() or "Auto"
+            payload["topo_contours"] = cnt_val if cnt_val in TOPO_CONTOUR_MODES else "Auto"
+        canvas_wgs = self._current_canvas_extent_wgs84()
+        if canvas_wgs is not None:
+            payload["canvas_extent_wgs84"] = canvas_wgs
         if hasattr(self, "edge_feather_spin"):
             payload["terrain_edge_feather_meters"] = float(self.edge_feather_spin.value())
         if hasattr(self, "dem_z_scale_spin"):
@@ -499,12 +556,12 @@ class PlanX3DCityDialog(QDialog):
             "</ol>"
         )
         summary.setMinimumHeight(GUIDE_SUMMARY_MIN_HEIGHT)
-        
+
         btn_layout = QHBoxLayout()
         self.open_guide_button = QPushButton("🌐 Open Reference Manual")
         self.open_guide_button.setObjectName("primaryButton")
         self.open_guide_button.clicked.connect(self._open_html_guide)
-        
+
         self.open_offline_button = QPushButton("📖 Open User Guide")
         self.open_offline_button.clicked.connect(self._open_user_guide)
 
@@ -561,17 +618,34 @@ class PlanX3DCityDialog(QDialog):
         basemap_group = QGroupBox("Optional QGIS basemap / XYZ background")
         basemap_grid = QGridLayout(basemap_group)
         self._add_layer_row(basemap_grid, 0, "basemap", required=False)
+        quick_bm_label = QLabel(
+            "<b>Quick XYZ basemaps</b><br><span style='color:#64748b'>"
+            "Add a ready-to-use web tile basemap at the bottom of your QGIS project and select it automatically.</span>"
+        )
+        quick_bm_label.setWordWrap(True)
+        quick_bm_widget = QWidget()
+        quick_bm_row = QHBoxLayout(quick_bm_widget)
+        quick_bm_row.setContentsMargins(0, 0, 0, 0)
+        self.quick_basemap_buttons = {}
+        for bm_key, bm_btn_label, bm_title, _bm_uri in QUICK_BASEMAP_PROVIDERS:
+            btn = QPushButton(bm_btn_label)
+            btn.setToolTip(f"Add '{bm_title}' XYZ tile layer to QGIS and select it as the 3D basemap.")
+            btn.clicked.connect(lambda _checked=False, k=bm_key: self._add_quick_basemap(k))
+            quick_bm_row.addWidget(btn)
+            self.quick_basemap_buttons[bm_key] = btn
+        basemap_grid.addWidget(quick_bm_label, 1, 0)
+        basemap_grid.addWidget(quick_bm_widget, 1, 1, 1, 2)
         basemap_size_label = QLabel(
-            "<b>Basemap export size</b><br><span style='color:#64748b'>Higher values are sharper but slower and produce larger PNG textures.</span>"
+            "<b>Basemap export size</b><br><span style='color:#64748b'>Higher values are sharper (aspect-ratio preserved over the local study extent).</span>"
         )
         basemap_size_label.setWordWrap(True)
         self.basemap_size_combo = QComboBox()
         for size in (1024, 2048, 4096, 8192):
-            self.basemap_size_combo.addItem(f"{size} x {size}", size)
+            self.basemap_size_combo.addItem(f"{size} px max", size)
         self.basemap_size_combo.setCurrentIndex(2)
-        basemap_grid.addWidget(basemap_size_label, 1, 0)
-        basemap_grid.addWidget(self.basemap_size_combo, 1, 1)
-        basemap_grid.addWidget(QLabel("Optional"), 1, 2)
+        basemap_grid.addWidget(basemap_size_label, 2, 0)
+        basemap_grid.addWidget(self.basemap_size_combo, 2, 1)
+        basemap_grid.addWidget(QLabel("Optional"), 2, 2)
         root.addWidget(basemap_group)
 
         optional_group = QGroupBox("Optional enrichment layers")
@@ -751,6 +825,24 @@ class PlanX3DCityDialog(QDialog):
         atmo_row.addWidget(self.atmosphere_preset_combo, 1)
         atmo_root.addLayout(atmo_row)
         root.addWidget(atmo_group)
+
+        topo_group = QGroupBox("Topography & Relief Coloring")
+        topo_form = QFormLayout(topo_group)
+        topo_help = QLabel(
+            "Choose how the 3D terrain surface is colored on open. In the viewer you can also switch live between "
+            "draped basemaps, cartographic hypsometric palettes, slope, aspect, hillshade, and contour lines."
+        )
+        topo_help.setWordWrap(True)
+        topo_form.addRow(topo_help)
+        self.topography_mode_combo = QComboBox()
+        for mode_val, mode_label in TOPOGRAPHY_MODE_OPTIONS:
+            self.topography_mode_combo.addItem(mode_label, mode_val)
+        self.topo_contours_combo = QComboBox()
+        for cnt_mode in TOPO_CONTOUR_MODES:
+            self.topo_contours_combo.addItem(cnt_mode, cnt_mode)
+        topo_form.addRow("Default terrain look", self.topography_mode_combo)
+        topo_form.addRow("Contour lines", self.topo_contours_combo)
+        root.addWidget(topo_group)
 
         asset_group = QGroupBox("Asset Theme / Material Pool")
         asset_root = QVBoxLayout(asset_group)
@@ -1125,6 +1217,26 @@ class PlanX3DCityDialog(QDialog):
                     combo.setCurrentIndex(idx)
 
         # Simple settings
+        if hasattr(self, "atmosphere_preset_combo") and "atmosphere_preset" in data:
+            idx = self.atmosphere_preset_combo.findData(str(data["atmosphere_preset"] or ""))
+            if idx >= 0:
+                self.atmosphere_preset_combo.setCurrentIndex(idx)
+        if hasattr(self, "topography_mode_combo") and "topography_mode" in data:
+            idx = self.topography_mode_combo.findData(str(data["topography_mode"] or "Auto"))
+            if idx >= 0:
+                self.topography_mode_combo.setCurrentIndex(idx)
+        if hasattr(self, "topo_contours_combo") and "topo_contours" in data:
+            idx = self.topo_contours_combo.findData(str(data["topo_contours"] or "Auto"))
+            if idx >= 0:
+                self.topo_contours_combo.setCurrentIndex(idx)
+        if hasattr(self, "edge_feather_spin") and "terrain_edge_feather_meters" in data:
+            with contextlib.suppress(TypeError, ValueError):
+                self.edge_feather_spin.setValue(float(data["terrain_edge_feather_meters"]))
+        if hasattr(self, "dem_z_scale_spin") and "dem_z_scale" in data:
+            with contextlib.suppress(TypeError, ValueError):
+                self.dem_z_scale_spin.setValue(float(data["dem_z_scale"]))
+        if hasattr(self, "raster_alpha_check") and "raster_alpha_blending" in data:
+            self.raster_alpha_check.setChecked(bool(data["raster_alpha_blending"]))
         if hasattr(self, "flatten_islands_check") and "flatten_islands" in data:
             self.flatten_islands_check.setChecked(bool(data["flatten_islands"]))
         if hasattr(self, "plateau_transition_spin") and "island_plateau_transition" in data:
@@ -1302,23 +1414,108 @@ class PlanX3DCityDialog(QDialog):
             f"Sample data generated and loaded ({folder}). Click 'Export and open 3D Viewer' to publish."
         )
 
+    def _add_quick_basemap(self, provider_key: str) -> None:
+        """Add or reuse an XYZ web basemap at the bottom of the QGIS layer tree."""
+        spec = next((item for item in QUICK_BASEMAP_PROVIDERS if item[0] == provider_key), None)
+        if spec is None:
+            return
+        _key, _btn_label, title, uri = spec
+        project = QgsProject.instance()
+        existing = None
+        for lyr in project.mapLayers().values():
+            if not isinstance(lyr, QgsRasterLayer) or not lyr.isValid():
+                continue
+            if lyr.name() == title or (lyr.source() or "").strip() == uri:
+                existing = lyr
+                break
+        if existing is None:
+            canvas = self.iface.mapCanvas() if (hasattr(self, "iface") and self.iface is not None) else None
+            prior_extent = canvas.extent() if (canvas is not None and not canvas.extent().isEmpty()) else None
+            had_layers = bool(project.mapLayers())
+            layer = QgsRasterLayer(uri, title, "wms")
+            if not layer.isValid():
+                QMessageBox.warning(
+                    self,
+                    "Quick basemap",
+                    f"Could not create XYZ basemap layer '{title}'. Check QGIS WMS/XYZ provider support.",
+                )
+                return
+            project.addMapLayer(layer, False)
+            project.layerTreeRoot().insertLayer(-1, layer)
+            if canvas is not None and had_layers and prior_extent is not None:
+                canvas.setExtent(prior_extent)
+                canvas.refresh()
+            target_layer = layer
+        else:
+            target_layer = existing
+
+        box = self.layer_boxes.get("basemap")
+        if box is not None:
+            box.setLayer(target_layer)
+        self._refresh_report()
+        self.set_status(
+            f"Selected '{title}' as the 3D basemap. It will be rendered over your local study bounds during export."
+        )
+
+    def _current_canvas_extent_wgs84(self) -> tuple[float, float, float, float] | None:
+        """Return the current QGIS canvas extent in WGS84 when zoomed to a local area."""
+        if not hasattr(self, "iface") or self.iface is None:
+            return None
+        try:
+            canvas = self.iface.mapCanvas()
+            if canvas is None:
+                return None
+            ext = canvas.extent()
+            if ext is None or ext.isNull() or ext.isEmpty():
+                return None
+            dst_crs = canvas.mapSettings().destinationCrs()
+            src_crs = dst_crs if dst_crs.isValid() else QgsProject.instance().crs()
+            if not src_crs.isValid():
+                return None
+            wgs = QgsCoordinateReferenceSystem.fromEpsgId(4326)
+            if src_crs.authid() != "EPSG:4326":
+                ext = QgsCoordinateTransform(src_crs, wgs, QgsProject.instance()).transformBoundingBox(ext)
+            box = (
+                float(ext.xMinimum()),
+                float(ext.yMinimum()),
+                float(ext.xMaximum()),
+                float(ext.yMaximum()),
+            )
+            w_deg = box[2] - box[0]
+            h_deg = box[3] - box[1]
+            if 0.0 < w_deg <= 2.5 and 0.0 < h_deg <= 2.5 and -180.0 <= box[0] and box[2] <= 180.0 and -85.0 <= box[1] and box[3] <= 85.0:
+                return box
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
     def _zoom_canvas_to_layers(self, layers: dict) -> None:
-        """Zoom the QGIS map canvas to fit the combined extent of loaded layers."""
+        """Zoom the QGIS map canvas to fit the combined extent of local loaded layers."""
         if not hasattr(self, "iface") or self.iface is None:
             return
         canvas = self.iface.mapCanvas()
         if canvas is None:
             return
+        dst_crs = canvas.mapSettings().destinationCrs()
+        if not dst_crs.isValid():
+            dst_crs = QgsProject.instance().crs()
         combined = None
         for layer in layers.values():
-            if layer is not None and hasattr(layer, "extent"):
-                ext = layer.extent()
-                if ext is None or ext.isEmpty():
-                    continue
-                if combined is None:
-                    combined = ext
-                else:
-                    combined.combineExtentWith(ext)
+            if layer is None or not hasattr(layer, "extent"):
+                continue
+            provider = (layer.providerType() or "").lower() if hasattr(layer, "providerType") else ""
+            if provider in ("wms", "wmts", "xyz", "arcgismapserver"):
+                continue
+            ext = layer.extent()
+            if ext is None or ext.isEmpty():
+                continue
+            if dst_crs.isValid() and hasattr(layer, "crs") and layer.crs().isValid() and layer.crs() != dst_crs:
+                with contextlib.suppress(Exception):
+                    ext = QgsCoordinateTransform(layer.crs(), dst_crs, QgsProject.instance()).transformBoundingBox(ext)
+            if combined is None:
+                combined = ext
+            else:
+                combined.combineExtentWith(ext)
         if combined is not None and not combined.isEmpty():
             canvas.setExtent(combined)
             canvas.refresh()

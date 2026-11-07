@@ -29,8 +29,26 @@ SAMPLE_EPSG = 32635  # UTM zone 35N – metric, works globally for demo purposes
 ORIGIN_X = 500000.0
 ORIGIN_Y = 4500000.0
 EXTENT_M = 600.0  # 600m x 600m study area
-DEM_RES_M = 4.0
+DEM_RES_M = 3.0
+BASEMAP_RES_M = 1.0
 BLOCK_GRID = 3   # 3 x 3 city blocks
+
+_STREAM_LOCAL_PTS = (
+    (50.0, 100.0),
+    (250.0, 250.0),
+    (450.0, 300.0),
+    (550.0, 500.0),
+)
+
+_HYPSOMETRIC_STOPS = (
+    (0.00, (118, 168, 126)),  # alluvial valley floor
+    (0.18, (150, 191, 134)),  # lower meadow terrace
+    (0.38, (194, 210, 146)),  # foothill olive/grass slope
+    (0.58, (224, 206, 152)),  # warm limestone bench
+    (0.76, (206, 173, 132)),  # upper upland shoulder
+    (0.90, (182, 154, 132)),  # rocky sub-crest
+    (1.00, (226, 221, 214)),  # summit limestone crest
+)
 
 
 class _LCG:
@@ -72,8 +90,60 @@ def _ensure_dir(path: Path) -> Path:
     return path
 
 
-def _write_dem(dem_path: Path) -> None:
-    """Write a small synthetic GeoTIFF DEM (gentle hill + noise)."""
+def _dist_to_stream(local_x: float, local_y: float) -> float:
+    best_sq = 1e18
+    for idx in range(len(_STREAM_LOCAL_PTS) - 1):
+        ax, ay = _STREAM_LOCAL_PTS[idx]
+        bx, by = _STREAM_LOCAL_PTS[idx + 1]
+        vx = bx - ax
+        vy = by - ay
+        denom = vx * vx + vy * vy
+        t = 0.0 if denom <= 1e-9 else max(0.0, min(1.0, ((local_x - ax) * vx + (local_y - ay) * vy) / denom))
+        px = ax + t * vx
+        py = ay + t * vy
+        dx = local_x - px
+        dy = local_y - py
+        d_sq = dx * dx + dy * dy
+        if d_sq < best_sq:
+            best_sq = d_sq
+    return math.sqrt(best_sq)
+
+
+def _sample_elevation_at(local_x: float, local_y: float, micro_jitter: float = 0.0) -> float:
+    """Realistic valley-corridor-to-twin-ridge terrain (meters above sea level)."""
+    u = local_x / EXTENT_M  # 0 (west) .. 1 (east)
+    v = local_y / EXTENT_M  # 0 (south) .. 1 (north)
+    base_slope = 36.0 + 18.0 * (1.0 - u) + 14.0 * v
+    nw_ridge = 74.0 * math.exp(-(((u - 0.14) / 0.30) ** 2 + ((v - 0.84) / 0.28) ** 2))
+    se_ridge = 52.0 * math.exp(-(((u - 0.87) / 0.27) ** 2 + ((v - 0.17) / 0.29) ** 2))
+    ne_knoll = 24.0 * math.exp(-(((u - 0.78) / 0.22) ** 2 + ((v - 0.80) / 0.22) ** 2))
+    spurs = (
+        4.5 * math.sin(u * 9.5 + v * 4.2) * math.cos(v * 7.0 - u * 3.1)
+        + 2.2 * math.cos(u * 17.0 - v * 13.0)
+    )
+    stream_d = _dist_to_stream(local_x, local_y)
+    valley_trough = -19.5 * math.exp(-((stream_d / 68.0) ** 2)) - 4.2 * math.exp(-((stream_d / 14.0) ** 2))
+    return max(18.0, base_slope + nw_ridge + se_ridge + ne_knoll + spurs + valley_trough + micro_jitter)
+
+
+def _lerp_hypsometric_rgb(t: float) -> tuple[float, float, float]:
+    tc = max(0.0, min(1.0, t))
+    for idx in range(len(_HYPSOMETRIC_STOPS) - 1):
+        t0, c0 = _HYPSOMETRIC_STOPS[idx]
+        t1, c1 = _HYPSOMETRIC_STOPS[idx + 1]
+        if tc <= t1 or idx == len(_HYPSOMETRIC_STOPS) - 2:
+            span = max(1e-6, t1 - t0)
+            f = max(0.0, min(1.0, (tc - t0) / span))
+            return (
+                c0[0] + (c1[0] - c0[0]) * f,
+                c0[1] + (c1[1] - c0[1]) * f,
+                c0[2] + (c1[2] - c0[2]) * f,
+            )
+    return _HYPSOMETRIC_STOPS[-1][1]
+
+
+def _write_dem(dem_path: Path) -> tuple[float, float]:
+    """Write a realistic valley-and-ridge GeoTIFF DEM; return (z_min, z_max)."""
     try:
         from osgeo import gdal, osr
     except ImportError as exc:  # pragma: no cover - QGIS ships GDAL
@@ -92,19 +162,115 @@ def _write_dem(dem_path: Path) -> None:
     band.SetNoDataValue(-9999.0)
 
     rnd = _LCG(42)
-    # Build elevation array row-by-row to keep memory tiny and avoid numpy dep.
+    z_min = 1e9
+    z_max = -1e9
     for r in range(rows):
+        local_y = EXTENT_M - (r + 0.5) * DEM_RES_M
         line = []
         for c in range(cols):
-            # Normalised coordinates in [-1, 1].
-            nx = (c / (cols - 1)) * 2 - 1
-            ny = (r / (rows - 1)) * 2 - 1
-            dome = 30.0 * math.exp(-(nx * nx + ny * ny) * 0.6)
-            ridges = 4.0 * math.sin(nx * 6.0) * math.cos(ny * 6.0)
-            noise = rnd.uniform(-0.6, 0.6)
-            line.append(50.0 + dome + ridges + noise)
+            local_x = (c + 0.5) * DEM_RES_M
+            elev = _sample_elevation_at(local_x, local_y, rnd.uniform(-0.18, 0.18))
+            if elev < z_min:
+                z_min = elev
+            if elev > z_max:
+                z_max = elev
+            line.append(elev)
         band.WriteRaster(0, r, cols, 1, _floats_to_bytes(line))
     band.FlushCache()
+    dataset.FlushCache()
+    dataset = None
+    return (z_min, z_max)
+
+
+def _write_sample_topographic_basemap(basemap_path: Path, z_min: float, z_max: float) -> None:
+    """Write a georeferenced 3-band RGB cartographic topographic basemap GeoTIFF."""
+    try:
+        from osgeo import gdal, osr
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("GDAL Python bindings are required for sample generation") from exc
+
+    cols = int(EXTENT_M / BASEMAP_RES_M)
+    rows = cols
+    driver = gdal.GetDriverByName("GTiff")
+    dataset = driver.Create(str(basemap_path), cols, rows, 3, gdal.GDT_Byte, options=["COMPRESS=DEFLATE"])
+    dataset.SetGeoTransform([ORIGIN_X, BASEMAP_RES_M, 0, ORIGIN_Y + EXTENT_M, 0, -BASEMAP_RES_M])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(SAMPLE_EPSG)
+    dataset.SetProjection(srs.ExportToWkt())
+
+    band_r = dataset.GetRasterBand(1)
+    band_g = dataset.GetRasterBand(2)
+    band_b = dataset.GetRasterBand(3)
+
+    z_span = max(1.0, z_max - z_min)
+    step = BASEMAP_RES_M
+    # NW primary sun (azimuth 315 deg, altitude 45 deg) + soft NE fill
+    lx1, ly1, lz1 = -0.50, 0.50, 0.7071
+    lx2, ly2, lz2 = 0.42, 0.42, 0.8049
+
+    for r in range(rows):
+        local_y = EXTENT_M - (r + 0.5) * step
+        row_r = bytearray(cols)
+        row_g = bytearray(cols)
+        row_b = bytearray(cols)
+        for c in range(cols):
+            local_x = (c + 0.5) * step
+            z = _sample_elevation_at(local_x, local_y)
+            zx = (_sample_elevation_at(min(EXTENT_M, local_x + step), local_y)
+                  - _sample_elevation_at(max(0.0, local_x - step), local_y)) / (2.0 * step)
+            zy = (_sample_elevation_at(local_x, min(EXTENT_M, local_y + step))
+                  - _sample_elevation_at(local_x, max(0.0, local_y - step))) / (2.0 * step)
+            inv_len = 1.0 / math.sqrt(zx * zx + zy * zy + 1.0)
+            nx = -zx * inv_len
+            ny = -zy * inv_len
+            nz = inv_len
+            slope_deg = math.degrees(math.acos(max(-1.0, min(1.0, nz))))
+            shade_main = max(0.0, nx * lx1 + ny * ly1 + nz * lz1)
+            shade_fill = max(0.0, nx * lx2 + ny * ly2 + nz * lz2)
+            shade = 0.42 + 0.52 * shade_main + 0.16 * shade_fill
+
+            cr, cg, cb = _lerp_hypsometric_rgb((z - z_min) / z_span)
+            if slope_deg > 18.0:
+                rock_t = min(0.65, (slope_deg - 18.0) / 28.0)
+                cr = cr * (1.0 - rock_t) + 168.0 * rock_t
+                cg = cg * (1.0 - rock_t) + 158.0 * rock_t
+                cb = cb * (1.0 - rock_t) + 148.0 * rock_t
+
+            stream_d = _dist_to_stream(local_x, local_y)
+            if stream_d < 5.5:
+                wt = max(0.0, min(0.85, (5.5 - stream_d) / 4.0))
+                cr = cr * (1.0 - wt) + 64.0 * wt
+                cg = cg * (1.0 - wt) + 136.0 * wt
+                cb = cb * (1.0 - wt) + 188.0 * wt
+
+            cr *= shade
+            cg *= shade
+            cb *= shade
+
+            grad_mag = max(0.08, math.hypot(zx, zy) * step)
+            dist_major = abs(((z + 12.5) % 25.0) - 12.5) / grad_mag
+            dist_minor = abs(((z + 2.5) % 5.0) - 2.5) / grad_mag
+            if dist_major < 1.15:
+                ct = 0.52 * (1.0 - dist_major / 1.15)
+                cr = cr * (1.0 - ct) + 92.0 * ct
+                cg = cg * (1.0 - ct) + 66.0 * ct
+                cb = cb * (1.0 - ct) + 44.0 * ct
+            elif dist_minor < 0.85:
+                ct = 0.26 * (1.0 - dist_minor / 0.85)
+                cr = cr * (1.0 - ct) + 112.0 * ct
+                cg = cg * (1.0 - ct) + 86.0 * ct
+                cb = cb * (1.0 - ct) + 60.0 * ct
+
+            row_r[c] = max(0, min(255, int(round(cr))))
+            row_g[c] = max(0, min(255, int(round(cg))))
+            row_b[c] = max(0, min(255, int(round(cb))))
+        band_r.WriteRaster(0, r, cols, 1, bytes(row_r))
+        band_g.WriteRaster(0, r, cols, 1, bytes(row_g))
+        band_b.WriteRaster(0, r, cols, 1, bytes(row_b))
+
+    band_r.FlushCache()
+    band_g.FlushCache()
+    band_b.FlushCache()
     dataset.FlushCache()
     dataset = None
 
@@ -287,6 +453,7 @@ def generate_sample_project(parent_dir: Path | None = None) -> dict:
     out = _ensure_dir(base / f"sample_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
 
     dem_path = out / "sample_dem.tif"
+    basemap_path = out / "sample_topo_basemap.tif"
     roi_path = out / "sample_roi.geojson"
     blocks_path = out / "sample_blocks.geojson"
     buildings_path = out / "sample_buildings.geojson"
@@ -295,7 +462,8 @@ def generate_sample_project(parent_dir: Path | None = None) -> dict:
     fences_path = out / "sample_fences.geojson"
     waterlines_path = out / "sample_waterlines.geojson"
 
-    _write_dem(dem_path)
+    z_min, z_max = _write_dem(dem_path)
+    _write_sample_topographic_basemap(basemap_path, z_min, z_max)
     _save_vector([_build_roi()], "Polygon", [("name", QVariant.String)], roi_path)
     _save_vector(_build_blocks(), "Polygon", [("block_id", QVariant.String), ("function", QVariant.String)], blocks_path)
     _save_vector(
@@ -316,14 +484,23 @@ def generate_sample_project(parent_dir: Path | None = None) -> dict:
 
     project = QgsProject.instance()
 
-    def _add_layer(layer, label):
+    def _add_layer(layer, label, bottom: bool = False):
         layer.setName(label)
         if not layer.isValid():
             raise RuntimeError(f"Failed to load sample layer: {label}")
-        project.addMapLayer(layer)
+        if bottom:
+            project.addMapLayer(layer, False)
+            project.layerTreeRoot().insertLayer(-1, layer)
+        else:
+            project.addMapLayer(layer)
         return layer
 
     layers = {
+        "basemap": _add_layer(
+            QgsRasterLayer(str(basemap_path), "PlanX Sample Topographic Basemap"),
+            "PlanX Sample Topographic Basemap",
+            bottom=True,
+        ),
         "dem": _add_layer(QgsRasterLayer(str(dem_path), "PlanX Sample DEM"), "PlanX Sample DEM"),
         "roi": _add_layer(QgsVectorLayer(str(roi_path), "PlanX Sample ROI", "ogr"), "PlanX Sample ROI"),
         "blocks": _add_layer(QgsVectorLayer(str(blocks_path), "PlanX Sample Blocks", "ogr"), "PlanX Sample Blocks"),

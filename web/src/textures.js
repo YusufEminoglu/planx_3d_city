@@ -21,6 +21,13 @@ export function rendererMaxAnisotropy() {
 }
 
 export function proceduralTextureCanvas(name, size = 256) {
+  if (name === 'Grass' || name === 'Earth' || name === 'Gravel' || name === 'Sand' || name === 'Water') {
+    const groundTex = createIslandTexturePreset(name);
+    if (groundTex) {
+      groundTex.repeat.set(1, 1);
+      return groundTex;
+    }
+  }
   // Surface recipes of the material catalogue (other names get a plain grid).
   const c = document.createElement('canvas');
   c.width = size;

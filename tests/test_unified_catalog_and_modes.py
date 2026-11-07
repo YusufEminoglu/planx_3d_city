@@ -111,6 +111,33 @@ class UnifiedModeAndCatalogTests(unittest.TestCase):
         self.assertIn("def _clear_all_layers", dialog_src)
         self.assertNotIn("Publish mode", dialog_src)
 
+    def test_basemap_and_topography_contracts_synced_between_python_and_web(self):
+        exporter_src = (PLUGIN_DIR / "exporter.py").read_text(encoding="utf-8")
+        dialog_src = (PLUGIN_DIR / "dialog.py").read_text(encoding="utf-8")
+        sample_src = (PLUGIN_DIR / "sample_generator.py").read_text(encoding="utf-8")
+        topo_js = (PLUGIN_DIR / "web" / "src" / "terrain" / "topography.js").read_text(encoding="utf-8")
+
+        self.assertIn('"road_width_field"', exporter_src)
+        self.assertIn('"Model-based"', exporter_src)
+        self.assertIn("QUICK_BASEMAP_PROVIDERS", dialog_src)
+        self.assertIn("OpenTopoMap", dialog_src)
+        self.assertIn("sample_topo_basemap.tif", sample_src)
+
+        for mode in (
+            "Texture",
+            "Natural Hypsometric",
+            "Mediterranean Relief",
+            "Anatolian Steppe",
+            "Alpine Relief",
+            "Topographic Contours",
+            "Elevation tint",
+            "Slope tint",
+            "Aspect",
+            "Hillshade",
+        ):
+            self.assertIn(f'"{mode}"', exporter_src)
+            self.assertIn(f"'{mode}'", topo_js)
+
 
 if __name__ == "__main__":
     unittest.main()

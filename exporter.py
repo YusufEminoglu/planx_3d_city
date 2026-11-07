@@ -1,41 +1,49 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import tempfile
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from qgis.PyQt.QtCore import QSize
-from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtCore import QEventLoop, QSize, QTimer
+from qgis.PyQt.QtGui import QColor, QImage
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
-    QgsCoordinateTransformContext,
     QgsMapRendererParallelJob,
     QgsMapSettings,
     QgsPointXY,
     QgsProject,
     QgsRasterFileWriter,
     QgsRasterPipe,
+    QgsRasterProjector,
+    QgsRectangle,
     QgsVectorFileWriter,
 )
 
 from .export_utils import (
     ExportCache,
+    basemap_pixel_size,
     coordinate_precision,
     dem_clip_window,
     dem_creation_options,
     file_signature,
     georeference_control_xy,
     georeference_record,
+    is_local_metric_bounds,
     PUBLISHING_README,
+    raw_argb_is_blank,
+    raw_argb_is_transparent,
     static_hosting_files,
     union_bounds,
+    utm_epsg_for_lonlat,
 )
 
 
@@ -62,6 +70,20 @@ TREE_VARIANT_CATALOG = (
     "Pine",
     "Broadleaf",
 )
+TOPOGRAPHY_VIEW_MODES = (
+    "Auto",
+    "Texture",
+    "Natural Hypsometric",
+    "Mediterranean Relief",
+    "Anatolian Steppe",
+    "Alpine Relief",
+    "Topographic Contours",
+    "Elevation tint",
+    "Slope tint",
+    "Aspect",
+    "Hillshade",
+)
+TOPO_CONTOUR_MODES = ("Auto", "Always on", "Off")
 ASSET_THEME_PRESETS = {
     "Modern Urban": {
         "pedestrians": ["Commuter", "Urban Casual", "Office", "Student", "Evening"],
@@ -479,6 +501,7 @@ def export_all(layer_map: dict, web_root: str, feedback=None) -> list[str]:
     export_crs = _target_export_crs(layer_map)
     if feedback and export_crs is not None:
         feedback(f"Export CRS -> {export_crs.authid() or export_crs.description()}")
+    scene_bounds = _viewer_bounds(layer_map, export_crs)
     cache = ExportCache(Path(web_root) / "data")
 
     dem_path = dem_dir / "mydem.tif"
@@ -490,8 +513,15 @@ def export_all(layer_map: dict, web_root: str, feedback=None) -> list[str]:
         manifest_inputs.append(_layer_manifest("dem", None, "dem/mydem.tif", True, required_inputs))
     else:
         try:
-            view = _viewer_bounds(layer_map, dem_layer.crs())
-            note = _export_dem(dem_layer, dem_path, view_bounds=view, cache=cache, optimize=True)
+            note = _export_dem(
+                dem_layer,
+                dem_path,
+                target_crs=export_crs,
+                view_bounds=scene_bounds,
+                cache=cache,
+                optimize=True,
+                is_elevation=True,
+            )
             if feedback and note:
                 feedback(f"DEM -> {dem_path.name}: {note}")
         except ExportError as exc:
@@ -512,13 +542,22 @@ def export_all(layer_map: dict, web_root: str, feedback=None) -> list[str]:
     texture_path = texture_dir / "siteplan.tif"
     plan_texture_layer = layer_map.get("plan_texture")
     if plan_texture_layer is not None:
-        _export_dem(plan_texture_layer, texture_path)
+        _export_dem(
+            plan_texture_layer,
+            texture_path,
+            target_crs=export_crs,
+            view_bounds=scene_bounds,
+            cache=None,
+            optimize=False,
+            is_elevation=False,
+        )
+        plan_bounds = _geotiff_bounds(texture_path) or _layer_bounds_in_crs(plan_texture_layer, export_crs)
         terrain_texture = {
             "key": "plan_texture",
             "target": "texture/siteplan.tif",
             "label": LABELS["plan_texture"],
             "sourceLayer": plan_texture_layer.name(),
-            "bounds": _layer_bounds_in_crs(plan_texture_layer, export_crs),
+            "bounds": plan_bounds,
         }
         written.append(str(texture_path))
         manifest_inputs.append(_layer_manifest("plan_texture", plan_texture_layer, "texture/siteplan.tif", False, required_inputs))
@@ -527,18 +566,39 @@ def export_all(layer_map: dict, web_root: str, feedback=None) -> list[str]:
             texture_path.unlink()
 
     basemap_path = texture_dir / "basemap.png"
-    if layer_map.get("basemap") is not None:
-        _export_basemap(layer_map, basemap_path)
-        base_map_texture = {
-            "key": "basemap",
-            "target": "texture/basemap.png",
-            "label": LABELS["basemap"],
-            "sourceLayer": layer_map["basemap"].name(),
-            "size": int(layer_map.get("basemap_export_size") or 4096),
-            "bounds": _layer_bounds_in_crs(layer_map["basemap"], export_crs),
-        }
-        written.append(str(basemap_path))
-        manifest_inputs.append(_layer_manifest("basemap", layer_map["basemap"], "texture/basemap.png", False, required_inputs))
+    basemap_layer = layer_map.get("basemap")
+    if basemap_layer is not None:
+        basemap_meta, basemap_warning = _export_basemap(
+            layer_map,
+            basemap_path,
+            export_crs=export_crs,
+            scene_bounds=scene_bounds,
+            feedback=feedback,
+        )
+        if basemap_meta is not None:
+            base_map_texture = {
+                "key": "basemap",
+                "target": "texture/basemap.png",
+                "label": LABELS["basemap"],
+                "sourceLayer": basemap_layer.name(),
+                "size": int(layer_map.get("basemap_export_size") or 4096),
+                "width": int(basemap_meta["width"]),
+                "height": int(basemap_meta["height"]),
+                "bounds": basemap_meta["bounds"],
+            }
+            written.append(str(basemap_path))
+            manifest_inputs.append(_layer_manifest("basemap", basemap_layer, "texture/basemap.png", False, required_inputs))
+            if feedback:
+                feedback(
+                    f"Basemap -> {basemap_path.name} "
+                    f"({basemap_meta['width']}x{basemap_meta['height']} px)"
+                )
+        else:
+            if basemap_path.exists():
+                basemap_path.unlink()
+            manifest_inputs.append(_layer_manifest("basemap", basemap_layer, "texture/basemap.png", True, required_inputs))
+            if feedback and basemap_warning:
+                feedback(f"Basemap skipped ({basemap_layer.name()}): {basemap_warning}")
     else:
         if basemap_path.exists():
             basemap_path.unlink()
@@ -569,7 +629,7 @@ def export_all(layer_map: dict, web_root: str, feedback=None) -> list[str]:
     road_access = _road_access_manifest(layer_map)
     field_mappings = _field_mappings_manifest(layer_map)
     analysis_defaults = _analysis_defaults_manifest(layer_map)
-    viewer_defaults = _viewer_defaults_manifest(layer_map)
+    viewer_defaults = _viewer_defaults_manifest(layer_map, has_exported_basemap=base_map_texture is not None)
     asset_theme, asset_pools, pedestrian_style = _asset_theme_manifest(layer_map)
     georeference = _georeference(layer_map, export_crs)
     manifest_path = write_manifest(
@@ -665,6 +725,7 @@ def _road_access_manifest(layer_map: dict) -> Optional[dict]:
 def _field_mappings_manifest(layer_map: dict) -> dict:
     keys = (
         "road_hierarchy_field",
+        "road_width_field",
         "building_population_field",
         "building_dwelling_field",
         "building_vehicle_field",
@@ -692,7 +753,7 @@ def _analysis_defaults_manifest(layer_map: dict) -> dict:
     }
 
 
-def _viewer_defaults_manifest(layer_map: dict) -> dict:
+def _viewer_defaults_manifest(layer_map: dict, has_exported_basemap: bool = False) -> dict:
     latitude = layer_map.get("latitude")
     if latitude is None:
         for lat_key in ("dem", "plan_texture", "roi", "buildings", "roads", "blocks"):
@@ -707,15 +768,36 @@ def _viewer_defaults_manifest(layer_map: dict) -> dict:
     tree_variant_count = max(1, min(len(TREE_VARIANT_CATALOG), tree_variant_count))
     tree_expr = str(layer_map.get("tree_height_random_expr") or "").strip()
     tree_render_mode = str(layer_map.get("tree_render_mode") or "Stylized").strip() or "Stylized"
-    if tree_render_mode not in ("Stylized", "Realistic"):
+    if tree_render_mode not in ("Stylized", "Realistic", "Model-based"):
         tree_render_mode = "Stylized"
     atmo_name = str(layer_map.get("atmosphere_preset") or "Midday Sunlight Clean").strip()
+    has_dem = layer_map.get("dem") is not None
     has_plan_texture = layer_map.get("plan_texture") is not None
     has_blocks = layer_map.get("blocks") is not None
-    default_island_transparency = 0.5 if (has_plan_texture and has_blocks) else 0.0
+    raw_topo_mode = str(layer_map.get("topography_mode") or layer_map.get("terrain_analysis_mode") or "Auto").strip() or "Auto"
+    if raw_topo_mode not in TOPOGRAPHY_VIEW_MODES:
+        raw_topo_mode = "Auto"
+    if raw_topo_mode == "Auto":
+        if has_plan_texture or has_exported_basemap or not has_dem:
+            topo_mode = "Texture"
+        else:
+            topo_mode = "Natural Hypsometric"
+    else:
+        topo_mode = raw_topo_mode
+    topo_contours = str(layer_map.get("topo_contours") or "Auto").strip() or "Auto"
+    if topo_contours not in TOPO_CONTOUR_MODES:
+        topo_contours = "Auto"
+    if (has_plan_texture or has_exported_basemap) and has_blocks:
+        default_island_transparency = 0.55
+    elif topo_mode != "Texture" and has_blocks:
+        default_island_transparency = 0.45
+    else:
+        default_island_transparency = 0.0
     return {
         "atmospherePreset": atmo_name,
         "buildingMode": "Auto Smart Massing",
+        "terrainAnalysisMode": topo_mode,
+        "topoContours": topo_contours,
         "showTerrainTexture": has_plan_texture,
         "showTerrainSides": True,
         "terrainSideDrop": 5.0,
@@ -730,7 +812,7 @@ def _viewer_defaults_manifest(layer_map: dict) -> dict:
         "terrainSmoothingStrength": 0.45,
         "terrainMaxSlope": 0.75,
         "facadeTextureScale": float(layer_map.get("facade_texture_scale") or 4.85),
-        "showXyzTiles": bool(layer_map.get("basemap")),
+        "showXyzTiles": bool(has_exported_basemap),
         "assetTheme": (layer_map.get("asset_theme") or ASSET_THEME_DEFAULT),
         "flattenIslands": bool(layer_map.get("flatten_islands", True)),
         "islandPlateauTransition": float(layer_map.get("island_plateau_transition") or 6.0),
@@ -857,59 +939,209 @@ def _layer_manifest(key: str, layer, target: str, empty: bool, required_inputs: 
     return item
 
 
+LOCAL_STUDY_KEYS = (
+    "roi",
+    "buildings",
+    "roads",
+    "blocks",
+    "parcels",
+    "plan_texture",
+    "dem",
+) + OPTIONAL_INPUTS
+
+VECTOR_BOUNDS_KEYS = (
+    "blocks",
+    "roads",
+    "buildings",
+    "parcels",
+    "sidewalks",
+    "pedestrian_paths",
+    "trees",
+    "hardscape",
+    "bike_lanes",
+    "fences",
+    "waterlines",
+    "mosques",
+    "tumulus",
+    "lights",
+    "benches",
+    "trashbins",
+    "busstops",
+)
+
+# Kept for backward compatibility; intentionally excludes global basemaps.
+VIEWER_BOUNDS_KEYS = VECTOR_BOUNDS_KEYS
+
+
+def _crs_same(crs_a, crs_b) -> bool:
+    if crs_a is None or crs_b is None:
+        return False
+    if not (crs_a.isValid() and crs_b.isValid()):
+        return False
+    auth_a = (crs_a.authid() or "").strip()
+    auth_b = (crs_b.authid() or "").strip()
+    if auth_a and auth_b:
+        return auth_a == auth_b
+    return crs_a == crs_b
+
+
+def _layer_centroid_lonlat(layer) -> Optional[tuple[float, float]]:
+    if layer is None or not hasattr(layer, "extent") or not hasattr(layer, "crs"):
+        return None
+    try:
+        src_crs = layer.crs()
+        if not src_crs.isValid():
+            return None
+        if hasattr(layer, "featureCount") and int(layer.featureCount()) == 0:
+            return None
+        if hasattr(layer, "updateExtents"):
+            layer.updateExtents()
+        extent = layer.extent()
+        if extent.isNull():
+            return None
+        cx = (extent.xMinimum() + extent.xMaximum()) / 2.0
+        cy = (extent.yMinimum() + extent.yMaximum()) / 2.0
+        if src_crs.authid() == "EPSG:4326":
+            lon, lat = float(cx), float(cy)
+        else:
+            wgs = QgsCoordinateReferenceSystem.fromEpsgId(4326)
+            pt = QgsCoordinateTransform(src_crs, wgs, QgsProject.instance()).transform(QgsPointXY(cx, cy))
+            lon, lat = float(pt.x()), float(pt.y())
+        if -180.0 <= lon <= 180.0 and -85.0 <= lat <= 85.0:
+            return (lon, lat)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def _target_export_crs(layer_map: dict):
-    """Choose one stable CRS for all vector exports so mixed-CRS projects stay aligned in the web viewer."""
-    candidates = (
-        "dem",
-        "plan_texture",
-        "roi",
-        "roads",
-        "buildings",
-        "blocks",
-        "parcels",
-        "trees",
-        "hardscape",
-        "sidewalks",
-        "pedestrian_paths",
-        "bike_lanes",
-        "lights",
-        "benches",
-        "trashbins",
-        "busstops",
-        "fences",
-        "waterlines",
-        "mosques",
-        "tumulus",
-        "basemap",
-    )
-    for key in candidates:
+    """Choose one metric projected CRS so vectors, DEM, siteplan, and basemap align in meters."""
+    # Pass 1: prefer an existing local metric CRS (UTM, national grid, local TM)
+    # from study layers; skip geographic degrees and global Web Mercator.
+    for key in LOCAL_STUDY_KEYS:
         layer = layer_map.get(key)
         if layer is None or not hasattr(layer, "crs"):
             continue
         crs = layer.crs()
-        if crs and crs.isValid():
-            return crs
+        if not (crs and crs.isValid()):
+            continue
+        if crs.isGeographic():
+            continue
+        if (crs.authid() or "").upper() in ("EPSG:3857", "EPSG:900913"):
+            continue
+        return crs
+
+    # Pass 2: derive an automatic WGS84 UTM zone from the study area's centroid
+    # so EPSG:4326 / EPSG:3857 layers never collapse to sub-metre degree meshes.
+    lonlat = None
+    for key in LOCAL_STUDY_KEYS:
+        lonlat = _layer_centroid_lonlat(layer_map.get(key))
+        if lonlat is not None:
+            break
+    if lonlat is None:
+        canvas_wgs = layer_map.get("canvas_extent_wgs84")
+        if isinstance(canvas_wgs, (list, tuple)) and len(canvas_wgs) == 4:
+            lonlat = (
+                (float(canvas_wgs[0]) + float(canvas_wgs[2])) / 2.0,
+                (float(canvas_wgs[1]) + float(canvas_wgs[3])) / 2.0,
+            )
+    if lonlat is None:
+        basemap = layer_map.get("basemap")
+        if basemap is not None and _local_raster_source(basemap):
+            lonlat = _layer_centroid_lonlat(basemap)
+    if lonlat is not None:
+        epsg = utm_epsg_for_lonlat(lonlat[0], lonlat[1])
+        if epsg is not None:
+            utm_crs = QgsCoordinateReferenceSystem.fromEpsgId(epsg)
+            if utm_crs.isValid():
+                return utm_crs
+
+    # Pass 3: last-resort fallback to any valid CRS present on the inputs.
+    for key in LOCAL_STUDY_KEYS + ("basemap",):
+        layer = layer_map.get(key)
+        if layer is not None and hasattr(layer, "crs") and layer.crs() and layer.crs().isValid():
+            return layer.crs()
     return None
+
+
+def _layer_bounds_tuple(layer, crs) -> Optional[tuple[float, float, float, float]]:
+    if layer is None or not hasattr(layer, "extent"):
+        return None
+    try:
+        if hasattr(layer, "featureCount") and int(layer.featureCount()) == 0:
+            return None
+        if hasattr(layer, "updateExtents"):
+            layer.updateExtents()
+        extent = layer.extent()
+        if extent.isNull():
+            return None
+        if crs is not None and crs.isValid() and hasattr(layer, "crs") and layer.crs().isValid() and not _crs_same(layer.crs(), crs):
+            extent = QgsCoordinateTransform(layer.crs(), crs, QgsProject.instance()).transformBoundingBox(extent)
+        box = (
+            float(extent.xMinimum()),
+            float(extent.yMinimum()),
+            float(extent.xMaximum()),
+            float(extent.yMaximum()),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return None
+        return box
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _bounds_dict(box: Optional[tuple[float, float, float, float]]) -> Optional[dict]:
+    if box is None:
+        return None
+    return {
+        "minX": float(box[0]),
+        "minY": float(box[1]),
+        "maxX": float(box[2]),
+        "maxY": float(box[3]),
+    }
 
 
 def _layer_bounds_in_crs(layer, crs) -> Optional[dict]:
     """Return {minX, minY, maxX, maxY} of `layer` transformed to `crs`, or None."""
-    if layer is None or not hasattr(layer, "extent"):
-        return None
+    return _bounds_dict(_layer_bounds_tuple(layer, crs))
+
+
+def _geotiff_bounds(path: Path) -> Optional[dict]:
+    """Read exact north-up GeoTIFF bounds written on disk when GDAL is available."""
     try:
-        extent = layer.extent()
-        if extent.isNull():
-            return None
-        if crs is not None and crs.isValid() and hasattr(layer, "crs") and layer.crs().isValid() and layer.crs() != crs:
-            extent = QgsCoordinateTransform(layer.crs(), crs, QgsProject.instance()).transformBoundingBox(extent)
-        return {
-            "minX": float(extent.xMinimum()),
-            "minY": float(extent.yMinimum()),
-            "maxX": float(extent.xMaximum()),
-            "maxY": float(extent.yMaximum()),
-        }
-    except Exception:
+        from osgeo import gdal
+    except ImportError:
         return None
+    ds = None
+    try:
+        ds = gdal.Open(str(path))
+        if ds is None or ds.RasterXSize <= 0 or ds.RasterYSize <= 0:
+            return None
+        gt = ds.GetGeoTransform()
+        if not gt:
+            return None
+        xs = [
+            gt[0],
+            gt[0] + gt[1] * ds.RasterXSize,
+            gt[0] + gt[2] * ds.RasterYSize,
+            gt[0] + gt[1] * ds.RasterXSize + gt[2] * ds.RasterYSize,
+        ]
+        ys = [
+            gt[3],
+            gt[3] + gt[4] * ds.RasterXSize,
+            gt[3] + gt[5] * ds.RasterYSize,
+            gt[3] + gt[4] * ds.RasterXSize + gt[5] * ds.RasterYSize,
+        ]
+        return {
+            "minX": float(min(xs)),
+            "minY": float(min(ys)),
+            "maxX": float(max(xs)),
+            "maxY": float(max(ys)),
+        }
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        ds = None
 
 
 def _export_vector(layer, out_path: Path, target_crs=None) -> None:
@@ -923,7 +1155,7 @@ def _export_vector(layer, out_path: Path, target_crs=None) -> None:
     options.layerName = out_path.stem
     output_crs = layer.crs() if hasattr(layer, "crs") else None
     if target_crs is not None and target_crs.isValid() and hasattr(layer, "crs") and layer.crs().isValid():
-        if layer.crs().authid() != target_crs.authid():
+        if not _crs_same(layer.crs(), target_crs):
             options.ct = QgsCoordinateTransform(layer.crs(), target_crs, QgsProject.instance())
             output_crs = target_crs
     # The GeoJSON driver writes 15 decimals by default; millimetres (or ~1 cm
@@ -940,25 +1172,60 @@ def _export_vector(layer, out_path: Path, target_crs=None) -> None:
         raise ExportError(f"Could not export {layer.name()} to {out_path}: {message}")
 
 
-def _export_dem(layer, out_path: Path, view_bounds=None, cache=None, optimize: bool = False) -> Optional[str]:
-    """Write a raster to out_path; returns a short note for the export log.
-
-    With optimize=True (the DEM), a local GDAL-readable source is cropped to
-    the viewer's scene bounds plus a margin and written as a DEFLATE-compressed
-    tiled GeoTIFF; anything GDAL cannot handle falls back to a plain copy.
-    """
+def _export_dem(
+    layer,
+    out_path: Path,
+    target_crs=None,
+    view_bounds=None,
+    cache=None,
+    optimize: bool = False,
+    is_elevation: bool = True,
+) -> Optional[str]:
+    """Write a raster to out_path in `target_crs`; returns a short export log note."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     source_path = _local_raster_source(layer)
+    src_crs = layer.crs() if hasattr(layer, "crs") else None
+    needs_reproject = bool(
+        target_crs is not None
+        and target_crs.isValid()
+        and src_crs is not None
+        and src_crs.isValid()
+        and not _crs_same(src_crs, target_crs)
+    )
+    target_authid = target_crs.authid() if (target_crs is not None and target_crs.isValid()) else ""
     signature = None
     if optimize and source_path:
-        signature = ["dem-v1", source_path, file_signature(source_path), list(view_bounds) if view_bounds else None]
+        signature = [
+            "dem-v2",
+            source_path,
+            file_signature(source_path),
+            target_authid,
+            list(view_bounds) if view_bounds else None,
+        ]
         if cache is not None and cache.is_fresh(out_path, signature):
             return "unchanged, kept"
     if out_path.exists():
         out_path.unlink()
 
     if source_path and os.path.exists(source_path):
-        if optimize:
+        if needs_reproject:
+            layer_target_bounds = _layer_bounds_tuple(layer, target_crs)
+            note = _gdal_warped_raster(
+                source_path,
+                out_path,
+                src_crs=src_crs,
+                target_crs=target_crs,
+                layer_target_bounds=layer_target_bounds,
+                view_bounds=view_bounds if optimize else None,
+                is_elevation=is_elevation,
+            )
+            if note:
+                if cache is not None:
+                    cache.record(out_path, signature)
+                return note
+            if out_path.exists():
+                out_path.unlink()
+        elif optimize:
             note = _gdal_optimized_dem(source_path, out_path, view_bounds)
             if note:
                 if cache is not None:
@@ -966,10 +1233,11 @@ def _export_dem(layer, out_path: Path, view_bounds=None, cache=None, optimize: b
                 return note
             if out_path.exists():
                 out_path.unlink()
-        shutil.copy2(source_path, out_path)
-        if cache is not None:
-            cache.record(out_path, signature)
-        return "copied"
+        if not needs_reproject:
+            shutil.copy2(source_path, out_path)
+            if cache is not None:
+                cache.record(out_path, signature)
+            return "copied"
 
     if cache is not None:
         cache.forget(out_path)
@@ -978,19 +1246,93 @@ def _export_dem(layer, out_path: Path, view_bounds=None, cache=None, optimize: b
     if not pipe.set(provider.clone()):
         raise ExportError(f"Could not create raster pipe for {layer.name()}")
 
+    out_crs = layer.crs()
+    out_extent = layer.extent()
+    out_w = max(1, int(layer.width()))
+    out_h = max(1, int(layer.height()))
+    transform_ctx = QgsProject.instance().transformContext()
+    if needs_reproject:
+        target_box = _layer_bounds_tuple(layer, target_crs)
+        if target_box is not None:
+            projector = QgsRasterProjector()
+            projector.setCrs(layer.crs(), target_crs, transform_ctx)
+            pipe.insert(2, projector)
+            out_crs = target_crs
+            out_extent = QgsRectangle(*target_box)
+
     writer = QgsRasterFileWriter(str(out_path))
     result = writer.writeRaster(
         pipe,
-        layer.width(),
-        layer.height(),
-        layer.extent(),
-        layer.crs(),
-        QgsCoordinateTransformContext(),
+        out_w,
+        out_h,
+        out_extent,
+        out_crs,
+        transform_ctx,
     )
     no_ras_error = getattr(getattr(QgsRasterFileWriter, "WriterError", QgsRasterFileWriter), "NoError")
     if result != no_ras_error:
-        raise ExportError(f"Could not export DEM {layer.name()} to {out_path}")
-    return "written"
+        raise ExportError(f"Could not export raster {layer.name()} to {out_path}")
+    return f"reprojected to {out_crs.authid()}" if needs_reproject else "written"
+
+
+def _gdal_warped_raster(
+    source_path: str,
+    out_path: Path,
+    src_crs,
+    target_crs,
+    layer_target_bounds,
+    view_bounds,
+    is_elevation: bool = True,
+) -> Optional[str]:
+    """Warp a GeoTIFF into `target_crs` (and optionally crop to `view_bounds`)."""
+    try:
+        from osgeo import gdal
+    except ImportError:
+        return None
+    src = None
+    dst = None
+    try:
+        src = gdal.Open(source_path)
+        if src is None or src.RasterCount < 1:
+            return None
+        band1 = src.GetRasterBand(1)
+        is_float = band1.DataType in (gdal.GDT_Float32, gdal.GDT_Float64)
+        src_nodata = band1.GetNoDataValue()
+        warp_kwargs = {
+            "format": "GTiff",
+            "dstSRS": target_crs.toWkt(),
+            "resampleAlg": gdal.GRA_Bilinear,
+            "creationOptions": dem_creation_options(is_float),
+        }
+        if not (src.GetProjection() or "").strip() and src_crs is not None and src_crs.isValid():
+            warp_kwargs["srcSRS"] = src_crs.toWkt()
+        if is_elevation:
+            warp_kwargs["dstNodata"] = float(src_nodata) if src_nodata is not None else -9999.0
+        cropped = False
+        if view_bounds is not None and layer_target_bounds is not None:
+            span = max(view_bounds[2] - view_bounds[0], view_bounds[3] - view_bounds[1], 0.0)
+            margin = max(span * 0.08, 120.0)
+            min_x = max(layer_target_bounds[0], view_bounds[0] - margin)
+            min_y = max(layer_target_bounds[1], view_bounds[1] - margin)
+            max_x = min(layer_target_bounds[2], view_bounds[2] + margin)
+            max_y = min(layer_target_bounds[3], view_bounds[3] + margin)
+            full_area = max(0.0, (layer_target_bounds[2] - layer_target_bounds[0]) * (layer_target_bounds[3] - layer_target_bounds[1]))
+            clip_area = max(0.0, (max_x - min_x) * (max_y - min_y))
+            if max_x > min_x and max_y > min_y and full_area > 0.0 and clip_area < full_area * 0.85:
+                warp_kwargs["outputBounds"] = (min_x, min_y, max_x, max_y)
+                cropped = True
+        dst = gdal.Warp(str(out_path), src, **warp_kwargs)
+        if dst is None:
+            return None
+        crs_label = target_crs.authid() or "target CRS"
+        if cropped:
+            return f"reprojected to {crs_label}, cropped to scene ({dst.RasterXSize}x{dst.RasterYSize} px)"
+        return f"reprojected to {crs_label} ({dst.RasterXSize}x{dst.RasterYSize} px)"
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        dst = None
+        src = None
 
 
 def _gdal_optimized_dem(source_path: str, out_path: Path, view_bounds) -> Optional[str]:
@@ -1029,15 +1371,6 @@ def _gdal_optimized_dem(source_path: str, out_path: Path, view_bounds) -> Option
         src = None
 
 
-# Layers the viewer derives its scene bounds from (ROI first), mirroring
-# deriveVectorBounds() in web/src/app.js.
-VIEWER_BOUNDS_KEYS = (
-    "blocks", "roads", "buildings", "parcels", "sidewalks", "pedestrian_paths",
-    "trees", "hardscape", "bike_lanes", "fences", "waterlines", "mosques", "tumulus",
-    "lights", "benches", "trashbins", "busstops", "plan_texture", "basemap", "dem",
-)
-
-
 def _georeference(layer_map: dict, crs) -> Optional[dict]:
     """WGS84 control points around the scene centre (for 3D Tiles), or None."""
     try:
@@ -1059,26 +1392,70 @@ def _georeference(layer_map: dict, crs) -> Optional[dict]:
         return None
 
 
+def _valid_scene_box(box: Optional[tuple[float, float, float, float]], crs) -> bool:
+    if box is None:
+        return False
+    if crs is not None and crs.isValid() and crs.isGeographic():
+        return 0.0 < (box[2] - box[0]) <= 5.0 and 0.0 < (box[3] - box[1]) <= 5.0
+    return is_local_metric_bounds(box)
+
+
 def _viewer_bounds(layer_map: dict, crs):
-    """Viewer scene bounds in `crs`, or None when they cannot be determined."""
-    roi = layer_map.get("roi")
-    layers = [roi] if roi is not None else [layer_map.get(k) for k in VIEWER_BOUNDS_KEYS]
-    boxes = []
-    for layer in layers:
-        if layer is None:
-            continue
-        if hasattr(layer, "updateExtents"):
-            layer.updateExtents()
-        extent = layer.extent()
-        if extent.isNull():
-            continue
-        if crs is not None and crs.isValid() and layer.crs().isValid() and layer.crs() != crs:
-            try:
-                extent = QgsCoordinateTransform(layer.crs(), crs, QgsProject.instance()).transformBoundingBox(extent)
-            except Exception:  # noqa: BLE001 - an untransformable extent disables cropping
-                return None
-        boxes.append((extent.xMinimum(), extent.yMinimum(), extent.xMaximum(), extent.yMaximum()))
-    return union_bounds(boxes)
+    """Viewer scene bounds in `crs`, mirroring `deriveVectorBounds()` in terrain.js.
+
+    Never unions global basemap or regional DEM extents with local vector study
+    layers; otherwise XYZ tiles blow the 3D terrain up to planetary coordinates.
+    """
+    roi_box = _layer_bounds_tuple(layer_map.get("roi"), crs)
+    if _valid_scene_box(roi_box, crs):
+        return roi_box
+
+    vec_boxes = []
+    for key in VECTOR_BOUNDS_KEYS:
+        box = _layer_bounds_tuple(layer_map.get(key), crs)
+        if _valid_scene_box(box, crs):
+            vec_boxes.append(box)
+    vec_union = union_bounds(vec_boxes)
+    if _valid_scene_box(vec_union, crs):
+        return vec_union
+
+    plan_box = _layer_bounds_tuple(layer_map.get("plan_texture"), crs)
+    if _valid_scene_box(plan_box, crs):
+        return plan_box
+
+    dem_box = _layer_bounds_tuple(layer_map.get("dem"), crs)
+    if _valid_scene_box(dem_box, crs):
+        return dem_box
+
+    canvas_wgs = layer_map.get("canvas_extent_wgs84")
+    if isinstance(canvas_wgs, (list, tuple)) and len(canvas_wgs) == 4 and crs is not None and crs.isValid():
+        try:
+            wgs_crs = QgsCoordinateReferenceSystem.fromEpsgId(4326)
+            rect = QgsRectangle(
+                float(canvas_wgs[0]),
+                float(canvas_wgs[1]),
+                float(canvas_wgs[2]),
+                float(canvas_wgs[3]),
+            )
+            if not _crs_same(wgs_crs, crs):
+                rect = QgsCoordinateTransform(wgs_crs, crs, QgsProject.instance()).transformBoundingBox(rect)
+            canvas_box = (
+                float(rect.xMinimum()),
+                float(rect.yMinimum()),
+                float(rect.xMaximum()),
+                float(rect.yMaximum()),
+            )
+            if _valid_scene_box(canvas_box, crs):
+                return canvas_box
+        except Exception:  # noqa: BLE001
+            canvas_box = None
+
+    basemap = layer_map.get("basemap")
+    if basemap is not None and _local_raster_source(basemap):
+        bm_box = _layer_bounds_tuple(basemap, crs)
+        if _valid_scene_box(bm_box, crs):
+            return bm_box
+    return None
 
 
 def _vector_signature(layer, target_crs):
@@ -1107,37 +1484,154 @@ def _vector_signature(layer, target_crs):
     ]
 
 
-def _export_basemap(layer_map: dict, out_path: Path) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists():
-        out_path.unlink()
+def _run_map_render_job(settings: QgsMapSettings, timeout_ms: int) -> tuple[Optional[QImage], Optional[str]]:
+    """Run QgsMapRendererParallelJob without freezing the QGIS UI or hanging offline."""
+    job = QgsMapRendererParallelJob(settings)
+    loop = QEventLoop()
+    timed_out = [False]
+    timer = QTimer()
+    timer.setSingleShot(True)
 
+    def _on_timeout() -> None:
+        timed_out[0] = True
+        with contextlib.suppress(Exception):
+            job.cancelWithoutBlocking()
+        loop.quit()
+
+    timer.timeout.connect(_on_timeout)
+    job.finished.connect(loop.quit)
+    job.start()
+    timer.start(max(1000, int(timeout_ms)))
+    exclude_input = getattr(getattr(QEventLoop, "ProcessEventsFlag", QEventLoop), "ExcludeUserInputEvents")
+    loop.exec(exclude_input)
+    timer.stop()
+
+    if timed_out[0]:
+        deadline = time.monotonic() + 0.5
+        while job.isActive() and time.monotonic() < deadline:
+            loop.processEvents(exclude_input, 50)
+        return None, f"timed out after {timeout_ms / 1000.0:.0f} s"
+
+    img = job.renderedImage()
+    if img is None or img.isNull():
+        return None, "renderer returned an empty image"
+    return img, None
+
+
+def _qimage_raw_argb(image: QImage) -> bytes:
+    fmt = getattr(getattr(QImage, "Format", QImage), "Format_ARGB32_Premultiplied")
+    converted = image.convertToFormat(fmt)
+    bits = converted.constBits()
+    if bits is None:
+        return b""
+    bits.setsize(converted.sizeInBytes())
+    return bytes(bits)
+
+
+def _is_remote_tile_layer(layer) -> bool:
+    try:
+        provider = (layer.providerType() or "").lower()
+    except AttributeError:
+        provider = ""
+    if provider in ("wms", "wmts", "xyz", "arcgismapserver", "vectortile"):
+        return True
+    src = (layer.source() or "").lower()
+    return "http://" in src or "https://" in src
+
+
+def _export_basemap(
+    layer_map: dict,
+    out_path: Path,
+    export_crs=None,
+    scene_bounds=None,
+    feedback=None,
+) -> tuple[Optional[dict], Optional[str]]:
+    """Render the selected QGIS basemap over `scene_bounds` in `export_crs`.
+
+    Returns `(metadata_dict, None)` on success or `(None, warning_reason)` when
+    the basemap has no local study bounds, times out offline, or renders blank.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     basemap = layer_map.get("basemap")
     if basemap is None:
-        return
-    size = int(layer_map.get("basemap_export_size") or 4096)
-    size = max(1024, min(8192, size))
+        return None, None
+    if hasattr(basemap, "isValid") and not basemap.isValid():
+        return None, "layer is invalid in QGIS"
 
-    extent_layer = layer_map.get("roi") or layer_map.get("dem") or basemap
-    extent = extent_layer.extent()
-    destination_crs = extent_layer.crs() if hasattr(extent_layer, "crs") and extent_layer.crs().isValid() else basemap.crs()
+    destination_crs = export_crs if (export_crs is not None and export_crs.isValid()) else basemap.crs()
+    bounds = scene_bounds if _valid_scene_box(scene_bounds, destination_crs) else _viewer_bounds(layer_map, destination_crs)
+    if bounds is None:
+        return (
+            None,
+            "no local study bounds found (select an ROI, vector layer, DEM, or zoom the map canvas to a local neighbourhood)",
+        )
+
+    rect = QgsRectangle(float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3]))
+    if rect.isEmpty() or rect.width() <= 0.0 or rect.height() <= 0.0:
+        return None, "study area extent is empty"
+
+    max_px = max(1024, min(8192, int(layer_map.get("basemap_export_size") or 4096)))
+    width, height = basemap_pixel_size(rect.width(), rect.height(), max_px=max_px, min_px=256)
+
+    transform_ctx = QgsProject.instance().transformContext()
+    if _is_remote_tile_layer(basemap):
+        probe_w, probe_h = basemap_pixel_size(rect.width(), rect.height(), max_px=128, min_px=64)
+        probe_settings = QgsMapSettings()
+        probe_settings.setLayers([basemap])
+        probe_settings.setDestinationCrs(destination_crs)
+        probe_settings.setTransformContext(transform_ctx)
+        probe_settings.setOutputSize(QSize(probe_w, probe_h))
+        probe_settings.setExtent(rect)
+        probe_settings.setBackgroundColor(QColor(0, 0, 0, 0))
+        probe_img, probe_err = _run_map_render_job(probe_settings, timeout_ms=6000)
+        if probe_img is None:
+            return None, f"tile server unreachable ({probe_err})"
+        if raw_argb_is_transparent(_qimage_raw_argb(probe_img)):
+            return None, "tile server returned an empty transparent tile over the study area"
 
     settings = QgsMapSettings()
     settings.setLayers([basemap])
-    settings.setExtent(extent)
     settings.setDestinationCrs(destination_crs)
-    settings.setTransformContext(QgsProject.instance().transformContext())
-    settings.setOutputSize(QSize(size, size))
-    settings.setBackgroundColor(QColor(255, 255, 255, 0))
+    settings.setTransformContext(transform_ctx)
+    settings.setOutputSize(QSize(width, height))
+    settings.setExtent(rect)
+    settings.setBackgroundColor(QColor(0, 0, 0, 0))
 
-    job = QgsMapRendererParallelJob(settings)
-    job.start()
-    job.waitForFinished()
-    rendered = job.renderedImage()
-    if rendered.isNull():
-        raise ExportError(f"Could not render basemap layer {basemap.name()}")
-    if not rendered.save(str(out_path), "PNG"):
+    rendered, err = _run_map_render_job(settings, timeout_ms=25000)
+    if rendered is None:
+        return None, err or "basemap render failed"
+
+    raw = _qimage_raw_argb(rendered)
+    if raw_argb_is_blank(raw):
+        return None, "rendered image is blank or uniform (check tile server connectivity or zoom bounds)"
+
+    vis = settings.visibleExtent()
+    vis_bounds = (
+        {
+            "minX": float(vis.xMinimum()),
+            "minY": float(vis.yMinimum()),
+            "maxX": float(vis.xMaximum()),
+            "maxY": float(vis.yMaximum()),
+        }
+        if not vis.isNull() and vis.width() > 0.0 and vis.height() > 0.0
+        else _bounds_dict(bounds)
+    )
+
+    tmp_path = out_path.with_name(out_path.stem + ".tmp.png")
+    with contextlib.suppress(OSError):
+        if tmp_path.exists():
+            tmp_path.unlink()
+    if not rendered.save(str(tmp_path), "PNG"):
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
         raise ExportError(f"Could not save rendered basemap to {out_path}")
+    os.replace(tmp_path, out_path)
+    return {
+        "width": int(rendered.width()),
+        "height": int(rendered.height()),
+        "bounds": vis_bounds,
+    }, None
 
 
 def _local_raster_source(layer) -> Optional[str]:

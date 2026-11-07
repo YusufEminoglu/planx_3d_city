@@ -152,6 +152,13 @@
         <label><span data-i18n="lblSideDrop">Base drop</span> <input type="range" min="0" max="40" step="0.5" data-setting="terrainSideDrop"></label>
         <label><span data-i18n="lblSideColor">Base color</span> <input type="color" data-setting="terrainSideColor"></label>
         <label><span data-i18n="lblDemQuality">DEM mesh quality</span> <input type="range" min="48" max="360" step="8" data-setting="demMeshQuality"></label>
+        <div class="dock-subtitle" data-i18n="lblTopoSection">Topography &amp; Relief Examples</div>
+        <div class="topo-preset-bar" data-topo-presets></div>
+        <label><span data-i18n="lblTerrainAnalysis">Topography view</span> <select data-setting="terrainAnalysisMode"></select></label>
+        <label><span data-i18n="lblTopoContours">Contour lines</span> <select data-setting="topoContours"></select></label>
+        <label><span data-i18n="lblDemZScale">Elevation Z scale</span> <input type="range" min="0.5" max="3.0" step="0.1" data-setting="demZScale"></label>
+        <label><span data-i18n="lblRoiFeather">ROI edge feather (m)</span> <input type="range" min="0" max="60" step="2" data-setting="terrainEdgeFeatherMeters"></label>
+        <label><input type="checkbox" data-setting="showXyzTiles"> <span data-i18n="lblXyzTiles">QGIS basemap texture</span></label>
         <label><span data-i18n="lblFog">Fog</span> <input type="range" min="0.0001" max="0.002" step="0.0001" data-setting="fogDensity"></label>
         <label><span data-i18n="lblTime">Time</span> <input type="range" min="0" max="24" step="0.1" data-setting="timeOfDay"></label>
         <div class="shadow-presets" id="time-quick-presets">
@@ -192,7 +199,11 @@
         <label><span data-i18n="lblRoadStyle">Road texture</span> <select data-setting="roadStyle"></select></label>
         <label><span data-i18n="lblPavementStyle">Ground texture</span> <select data-setting="pavementStyle"></select></label>
         <label><span data-i18n="lblTerrainTileMeters">Texture tile size (m)</span> <input type="range" min="5" max="300" step="5" data-setting="terrainTileMeters"></label>
+        <div class="dock-subtitle" data-i18n="lblTopoSection">Topography &amp; Relief Examples</div>
+        <div class="topo-preset-bar" id="topo-preset-bar" data-topo-presets></div>
         <label><span data-i18n="lblTerrainAnalysis">Topography view</span> <select data-setting="terrainAnalysisMode"></select></label>
+        <label><span data-i18n="lblTopoContours">Contour lines</span> <select data-setting="topoContours"></select></label>
+        <label><span data-i18n="lblDemZScale">Elevation Z scale</span> <input type="range" min="0.5" max="3.0" step="0.1" data-setting="demZScale"></label>
         <label><input type="checkbox" data-setting="showXyzTiles"> <span data-i18n="lblXyzTiles">QGIS basemap texture</span></label>
         <label><span data-i18n="lblHardscapeStyle">Hardscape texture</span> <select data-setting="hardscapeStyle"></select></label>
         <label><span data-i18n="lblHardscapeHeight">Hardscape height</span> <input type="range" min="0" max="2" step="0.05" data-setting="hardscapeHeight"></label>
@@ -454,6 +465,8 @@
     <div id="compass-wrap">
         <canvas id="compass-canvas" width="48" height="48"></canvas>
     </div>
+
+    <div id="topo-legend" class="topo-legend hidden" aria-live="polite"></div>
 
     <div id="split-divider" style="display:none" title="Drag to compare"><span class="split-label split-left">Existing</span><span class="split-label split-right">Scenario</span></div>
     <div id="scene-state-indicator" title="Scene auto-saved to the project so the portable ZIP can freeze it">💾 <span data-i18n="sceneSaved">Scene saved</span></div>
