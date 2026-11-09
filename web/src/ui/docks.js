@@ -302,12 +302,16 @@ function applyDockSetting(key, value, inputType) {
     state.baseMapTexture = null;
     updateDockControls();
   }
-  if (key === 'showTerrainTexture' || key === 'terrainTextureBrightness' || key === 'terrainTextureContrast' || key === 'terrainAnalysisMode') {
+  if (key === 'showTerrainTexture' || key === 'terrainTextureBrightness' || key === 'terrainTextureContrast') {
     state.terrainTexture = null;
   }
-  if (key === 'showXyzTiles' || key === 'xyzTileUrl') {
+  if (key === 'showXyzTiles' || key === 'xyzTileUrl' || key === 'terrainTextureBrightness' || key === 'terrainTextureContrast') {
     state.baseMapTexture = null;
   }
+  if (key === 'showXyzTiles' && settings.showXyzTiles && !state.projectManifest?.baseMapTexture?.target) {
+    setStatus('No QGIS basemap was exported in this project; select a basemap in QGIS Data and re-export.');
+  }
+  updateDockControls();
   savePersistedSettings();
   if (key === 'timeOfDay' || key === 'weather' || key === 'fogDensity' || key === 'enableBloom' || key === 'enableSSAO') {
     if (key === 'weather') updateWeather();
@@ -363,6 +367,19 @@ export function initDockUi() {
   document.querySelectorAll('.dock-panel [data-setting]').forEach((el) => {
     const handler = () => applyDockSetting(el.dataset.setting, el.type === 'checkbox' ? el.checked : el.value, el.type);
     el.addEventListener(el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input', handler);
+  });
+
+  document.addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-topo-preset]');
+    if (!chip) return;
+    const mode = chip.dataset.topoMode;
+    const contours = chip.dataset.topoContours;
+    if (!mode) return;
+    settings.terrainAnalysisMode = mode;
+    if (contours) settings.topoContours = contours;
+    updateDockControls();
+    savePersistedSettings();
+    rebuildScene();
   });
 
   // Shadow study presets — jump dayOfYear to a solstice/equinox and clamp time to noon.

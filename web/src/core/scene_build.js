@@ -200,6 +200,7 @@ export async function rebuildScene() {
   if (state.terrainMesh) {
     world.remove(state.terrainMesh);
     state.terrainMesh.geometry.dispose();
+    state.terrainMesh.material.userData?.roiMaskTexture?.dispose?.();
     state.terrainMesh.material.dispose();
     state.terrainMesh = null;
   }

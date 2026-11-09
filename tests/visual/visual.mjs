@@ -84,7 +84,8 @@ async function comparePngs({ a, b, tolerance }) {
   return { share: bad / (w * h), diff: c.toDataURL('image/png') };
 }
 
-const server = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: webRoot, stdio: 'ignore' });
+const pyExe = process.env.PLANX_PYTHON_EXE || (process.platform === 'win32' ? 'py' : 'python3');
+const server = spawn(pyExe, ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: webRoot, stdio: 'ignore' });
 await new Promise((r) => setTimeout(r, 800));
 const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 let failed = false;

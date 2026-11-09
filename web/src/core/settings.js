@@ -4,11 +4,12 @@
 import { textureSets, assetThemePresets, BUILDING_MODE_OPTIONS } from '../catalog.js';
 import { catalogueName, FACADE_TEXTURE_FLOORS } from '../material_catalogue.js';
 import { propFirst, normalizeHexColor, presetValue, roofShapeValue, setFieldNameResolver } from '../props.js';
+import { TOPOGRAPHY_MODES, TOPO_CONTOUR_OPTIONS } from '../terrain/topography.js';
 import { state } from './state.js';
 import { isPortableMode } from './scene.js';
 
 export const FACADE_TEXTURE_SCALE_MULTIPLIER = 4.85;
-export const SETTINGS_SCHEMA_VERSION = 11;
+export const SETTINGS_SCHEMA_VERSION = 12;
 
 export const functionColorState = {};
 export const functionFacadeState = {};
@@ -134,6 +135,11 @@ export const settings = {
   buildingMode: 'Auto Smart Massing',
   facadeMode: 'Auto by function',
   terrainAnalysisMode: 'Texture',
+  topoContours: 'Auto',
+  demZScale: 1.0,
+  terrainEdgeFeatherMeters: 15.0,
+  rasterAlphaBlending: true,
+  atmospherePreset: 'Midday Sunlight Clean',
   assetTheme: 'Modern Urban',
   showXyzTiles: false,
   xyzTileUrl: '',
@@ -285,7 +291,9 @@ export const PERSISTED_SETTING_KEYS = [
   'terrainOutsideColor', 'terrainSmoothingPasses', 'terrainSmoothingStrength', 'terrainMaxSlope',
   'showTerrainSides', 'terrainSideDrop', 'terrainSideColor',
   'fogDensity', 'autoTime', 'autoTimeSpeed', 'enableSSAO', 'enableBloom', 'atmosphere', 'treeWind', 'depthOfField',
-  'pavementStyle', 'hardscapeStyle', 'hardscapeHeight', 'buildingMode', 'facadeMode', 'facadeTextureScale', 'terrainAnalysisMode', 'showXyzTiles', 'xyzTileUrl',
+  'pavementStyle', 'hardscapeStyle', 'hardscapeHeight', 'buildingMode', 'facadeMode', 'facadeTextureScale',
+  'terrainAnalysisMode', 'topoContours', 'demZScale', 'terrainEdgeFeatherMeters', 'rasterAlphaBlending', 'atmospherePreset',
+  'showXyzTiles', 'xyzTileUrl',
   'assetTheme',
   'floorHeight', 'roofTexture', 'roofShape', 'roofHeight', 'roadStyle', 'roadColor', 'sidewalkColor', 'roadColorMode', 'roadWidth',
   'showBikeLanes', 'bikeLaneWidth', 'bikeLaneColor', 'showBikes', 'bikeDensity', 'bikeSpeed',
@@ -350,6 +358,12 @@ function loadPersistedSettings() {
     }
     if (!BUILDING_MODE_OPTIONS.includes(settings.buildingMode)) {
       settings.buildingMode = 'Auto Smart Massing';
+    }
+    if (!TOPOGRAPHY_MODES.includes(settings.terrainAnalysisMode)) {
+      settings.terrainAnalysisMode = 'Texture';
+    }
+    if (!TOPO_CONTOUR_OPTIONS.includes(settings.topoContours)) {
+      settings.topoContours = 'Auto';
     }
     settings.roofShape = roofShapeValue(settings.roofShape, 'Pyramid');
     // Catalogue names: settings saved with legacy names load as their entries.
@@ -444,6 +458,9 @@ export function savePersistedSettings() {
     const payload = {};
     for (const key of PERSISTED_SETTING_KEYS) payload[key] = settings[key];
     payload._schemaVersion = SETTINGS_SCHEMA_VERSION;
+    if (state.projectManifest?.exportedAt) {
+      payload._lastManifestExportedAt = String(state.projectManifest.exportedAt);
+    }
     localStorage.setItem('planx_3d_city_settings', JSON.stringify(payload));
   } catch (err) {
     console.warn('Could not save PlanX viewer settings', err);

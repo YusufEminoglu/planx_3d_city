@@ -12,6 +12,7 @@ import { updateTimeOfDay } from '../core/daylight.js';
 import { syncWind } from '../layers/trees.js';
 import { checkTimeChange, updateWeather } from '../layers/environment.js';
 import { rebuildScene } from '../core/scene_build.js';
+import { TOPOGRAPHY_MODES, TOPO_CONTOUR_OPTIONS } from '../terrain/topography.js';
 
 export let globalGui = null;
 export let functionGuiRefs = null;
@@ -38,8 +39,8 @@ export function addGui() {
   terrain.add(settings, 'showTerrainTexture').name('Plan texture').onChange(rebuildScene);
   terrain.add(settings, 'showOutsideRoiTerrain').name(t('lblOutsideRoiTerrain')).onChange(rebuildScene);
   terrain.add(settings, 'terrainTextureOpacity', 0.1, 1.0, 0.05).name('Texture opacity').onChange(rebuildScene);
-  terrain.add(settings, 'terrainTextureBrightness', 0.5, 1.5, 0.05).name('Texture brightness').onChange(() => { state.terrainTexture = null; rebuildScene(); });
-  terrain.add(settings, 'terrainTextureContrast', 0.5, 1.8, 0.05).name('Texture contrast').onChange(() => { state.terrainTexture = null; rebuildScene(); });
+  terrain.add(settings, 'terrainTextureBrightness', 0.5, 1.5, 0.05).name('Texture brightness').onChange(() => { state.terrainTexture = null; state.baseMapTexture = null; rebuildScene(); });
+  terrain.add(settings, 'terrainTextureContrast', 0.5, 1.8, 0.05).name('Texture contrast').onChange(() => { state.terrainTexture = null; state.baseMapTexture = null; rebuildScene(); });
   terrain.addColor(settings, 'terrainOutsideColor').name('Outside ROI color').onChange(rebuildScene);
   terrain.add(settings, 'showTerrainSides').name('Build sides').onChange(rebuildScene);
   terrain.add(settings, 'terrainSideDrop', 0, 40, 0.5).name('Side drop from DEM min').onChange(rebuildScene);
@@ -48,7 +49,9 @@ export function addGui() {
   terrain.add(settings, 'terrainSmoothingPasses', 0, 5, 1).name('DEM smooth passes').onChange(rebuildScene);
   terrain.add(settings, 'terrainSmoothingStrength', 0, 0.9, 0.05).name('DEM smooth strength').onChange(rebuildScene);
   terrain.add(settings, 'terrainMaxSlope', 0.1, 3.0, 0.05).name('DEM max slope').onChange(rebuildScene);
-  terrain.add(settings, 'terrainAnalysisMode', ['Texture', 'Elevation tint', 'Slope tint']).name('Topography view').onChange(rebuildScene);
+  terrain.add(settings, 'terrainAnalysisMode', TOPOGRAPHY_MODES).name('Topography view').onChange(rebuildScene);
+  terrain.add(settings, 'topoContours', TOPO_CONTOUR_OPTIONS).name('Topo contours').onChange(rebuildScene);
+  terrain.add(settings, 'demZScale', 0.5, 3.0, 0.1).name('Elevation Z scale').onChange(rebuildScene);
   terrain.add(settings, 'flattenIslands').name(t('flattenIslands')).onChange(rebuildScene);
   terrain.add(settings, 'islandPlateauTransition', 0, 20, 1).name(t('islandPlateauTransition')).onChange(rebuildScene);
   terrain.add(settings, 'dayOfYear', 1, 365, 1).name(t('dayOfYear')).onChange(updateTimeOfDay);

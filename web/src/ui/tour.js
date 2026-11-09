@@ -80,7 +80,7 @@ const TOUR_SETTING_KEYS = [
   'showCars', 'showRoads', 'showSidewalks', 'showPedestrianPaths', 'showCrosswalks', 'showPedestrians',
   'showBikeLanes', 'showBikes', 'bikeLaneWidth', 'bikeLaneColor', 'bikeDensity', 'bikeSpeed',
   'roadColorMode', 'roadColor', 'sidewalkColor', 'showWindPlumes', 'windDirectionDeg', 'windPlumeDistance',
-  'showTerrainTexture', 'showTerrainSides'
+  'showTerrainTexture', 'showXyzTiles', 'showTerrainSides', 'terrainAnalysisMode', 'topoContours', 'demZScale'
 ];
 
 function vectorToPlain(v) {

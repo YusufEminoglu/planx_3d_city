@@ -21,7 +21,7 @@ export const BUILDING_MODE_OPTIONS = [
 // Texture sets offered by the style panels, from the shared material
 // catalogue (English names; legacy names resolve through presetValue).
 export const textureSets = {
-  pavement: surfacesFor('walk'),
+  pavement: { ...surfacesFor('walk'), ...surfacesFor('ground') },
   road: surfacesFor('road'),
   island: { None: null, ...surfacesFor('ground') },
   hardscape: surfacesFor('walk'),

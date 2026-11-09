@@ -27,7 +27,8 @@ const PORT = 8768;
 // server does) and headless Chromium has no clipboard permission.
 const IGNORE = [/api\/scene-state/, /api\/selection/, /Failed to load resource/, /clipboard/i, /favicon/];
 
-const server = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: webRoot, stdio: 'ignore' });
+const pyExe = process.env.PLANX_PYTHON_EXE || (process.platform === 'win32' ? 'py' : 'python3');
+const server = spawn(pyExe, ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: webRoot, stdio: 'ignore' });
 await new Promise((r) => setTimeout(r, 800));
 const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 const errors = [];

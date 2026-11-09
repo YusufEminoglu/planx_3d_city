@@ -24,8 +24,59 @@ DEM_MARGIN_PX = 32
 DEM_MARGIN_FRACTION = 0.02
 # Cropping below this saving is not worth re-encoding the raster.
 DEM_MIN_AREA_SAVING = 0.10
+# Extents wider than 250 km come from global XYZ/WMS tile providers rather than
+# a city/neighbourhood study area and must never size the 3D terrain mesh.
+MAX_LOCAL_EXTENT_M = 250_000.0
 
 CACHE_FILE = ".planx_export_cache.json"
+
+
+def is_local_metric_bounds(bounds: Optional[Bounds], max_span_m: float = MAX_LOCAL_EXTENT_M) -> bool:
+    """True when ``bounds`` is a finite non-empty metric box within ``max_span_m``."""
+    if bounds is None or len(bounds) != 4 or not all(map(_finite, bounds)):
+        return False
+    min_x, min_y, max_x, max_y = (float(v) for v in bounds)
+    width = max_x - min_x
+    height = max_y - min_y
+    return 0.0 < width <= max_span_m and 0.0 < height <= max_span_m
+
+
+def utm_epsg_for_lonlat(lon: float, lat: float) -> Optional[int]:
+    """Return the WGS84 UTM EPSG code (326xx / 327xx) for ``(lon, lat)``, or None."""
+    if not (_finite(lon) and _finite(lat)):
+        return None
+    lon_f = float(lon)
+    lat_f = float(lat)
+    if not (-180.0 <= lon_f <= 180.0 and -85.0 <= lat_f <= 85.0):
+        return None
+    zone = int(math.floor((lon_f + 180.0) / 6.0) + 1)
+    zone = max(1, min(60, zone))
+    return (32600 if lat_f >= 0.0 else 32700) + zone
+
+
+def basemap_pixel_size(width_m: float, height_m: float, max_px: int = 4096, min_px: int = 256) -> tuple[int, int]:
+    """Aspect-preserving pixel dimensions for a rendered basemap texture."""
+    hi = max(64, min(8192, int(max_px or 4096)))
+    lo = max(16, min(hi, int(min_px or 256)))
+    if not (_finite(width_m) and _finite(height_m)) or width_m <= 0.0 or height_m <= 0.0:
+        return (hi, hi)
+    if width_m >= height_m:
+        return (hi, max(lo, min(hi, int(round(hi * float(height_m) / float(width_m))))))
+    return (max(lo, min(hi, int(round(hi * float(width_m) / float(height_m))))), hi)
+
+
+def raw_argb_is_transparent(raw: bytes) -> bool:
+    """True when every pixel in a premultiplied ARGB32 buffer is fully transparent."""
+    return not raw or raw.count(0) == len(raw)
+
+
+def raw_argb_is_blank(raw: bytes) -> bool:
+    """True when an ARGB32 buffer is empty, fully transparent, or one solid colour."""
+    if not raw or len(raw) < 4:
+        return True
+    if raw_argb_is_transparent(raw):
+        return True
+    return raw == raw[:4] * (len(raw) // 4)
 
 
 def union_bounds(items: Iterable[Optional[Bounds]]) -> Optional[Bounds]:

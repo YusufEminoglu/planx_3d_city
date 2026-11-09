@@ -135,8 +135,8 @@ async function loadPortableSceneState() {
   }
 }
 
-function applySceneStateSettings(state) {
-  const saved = state && state.settings;
+function applySceneStateSettings(snapshot) {
+  const saved = snapshot && snapshot.settings;
   if (!saved) return;
   for (const key of PERSISTED_SETTING_KEYS) {
     if (!(key in saved) || !(key in settings)) continue;
@@ -148,20 +148,20 @@ function applySceneStateSettings(state) {
   settings.roofTexture = presetValue(settings.roofTexture, textureSets.roof, 'ClayTile');
 }
 
-function applySceneStateStyles(state) {
-  if (!state) return;
-  if (state.functionStyles && typeof state.functionStyles === 'object') {
-    Object.entries(state.functionStyles).forEach(([k, v]) => { functionBuildingStyleState[k] = v; });
+function applySceneStateStyles(snapshot) {
+  if (!snapshot) return;
+  if (snapshot.functionStyles && typeof snapshot.functionStyles === 'object') {
+    Object.entries(snapshot.functionStyles).forEach(([k, v]) => { functionBuildingStyleState[k] = v; });
   }
-  if (state.blockStyles && typeof state.blockStyles === 'object') {
-    Object.entries(state.blockStyles).forEach(([k, v]) => { blockCategoryStyleState[k] = v; });
+  if (snapshot.blockStyles && typeof snapshot.blockStyles === 'object') {
+    Object.entries(snapshot.blockStyles).forEach(([k, v]) => { blockCategoryStyleState[k] = v; });
   }
-  if (Array.isArray(state.mosqueCustomizations)) state.mosqueCustomizations = state.mosqueCustomizations;
-  if (Array.isArray(state.tumulusCustomizations)) state.tumulusCustomizations = state.tumulusCustomizations;
+  if (Array.isArray(snapshot.mosqueCustomizations)) state.mosqueCustomizations = snapshot.mosqueCustomizations;
+  if (Array.isArray(snapshot.tumulusCustomizations)) state.tumulusCustomizations = snapshot.tumulusCustomizations;
 }
 
-async function applySceneStateModels(state) {
-  const models = state && state.models;
+async function applySceneStateModels(snapshot) {
+  const models = snapshot && snapshot.models;
   if (!Array.isArray(models)) return;
   for (const model of models) {
     if (!model || !model.id) continue;

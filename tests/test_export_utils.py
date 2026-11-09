@@ -76,7 +76,6 @@ class MiscTest(unittest.TestCase):
             self.assertFalse(cache2.is_fresh(out, ["sig"]))
 
 
-
 class GeoreferenceTests(unittest.TestCase):
     def test_control_points(self):
         self.assertEqual(eu.georeference_control_xy((500.0, 200.0)), [(500.0, 200.0), (1500.0, 200.0), (500.0, 1200.0)])
@@ -104,6 +103,44 @@ class StaticHostingTests(unittest.TestCase):
         self.assertIn('location.replace("src/?portable=1" + location.hash)', files["index.html"])
         self.assertIn("public", files[".gitlab-ci.yml"])
         self.assertTrue(any("GitHub Pages" in line for line in eu.PUBLISHING_README))
+
+
+class BasemapAndBoundsSafetyTests(unittest.TestCase):
+    def test_is_local_metric_bounds_rejects_global_xyz_extents(self):
+        web_mercator_world = (-20037508.34, -20037508.34, 20037508.34, 20037508.34)
+        self.assertFalse(eu.is_local_metric_bounds(web_mercator_world))
+        self.assertFalse(eu.is_local_metric_bounds(None))
+        self.assertFalse(eu.is_local_metric_bounds((100.0, 100.0, 100.0, 200.0)))
+        self.assertFalse(eu.is_local_metric_bounds((0.0, 0.0, float("nan"), 500.0)))
+        self.assertTrue(eu.is_local_metric_bounds((499500.0, 4499500.0, 501200.0, 4501100.0)))
+
+    def test_utm_epsg_for_lonlat(self):
+        # Istanbul (~28.97E, 41.01N) -> UTM Zone 35N (EPSG:32635)
+        self.assertEqual(eu.utm_epsg_for_lonlat(28.9784, 41.0082), 32635)
+        # Ankara (~32.85E, 39.92N) -> UTM Zone 36N (EPSG:32636)
+        self.assertEqual(eu.utm_epsg_for_lonlat(32.8597, 39.9334), 32636)
+        # Southern hemisphere (Sydney ~151.21E, -33.87S) -> UTM Zone 56S (EPSG:32756)
+        self.assertEqual(eu.utm_epsg_for_lonlat(151.2093, -33.8688), 32756)
+        # Out-of-range / polar / NaN rejected
+        self.assertIsNone(eu.utm_epsg_for_lonlat(200.0, 40.0))
+        self.assertIsNone(eu.utm_epsg_for_lonlat(29.0, 89.0))
+        self.assertIsNone(eu.utm_epsg_for_lonlat(float("nan"), 41.0))
+
+    def test_basemap_pixel_size_preserves_aspect_ratio(self):
+        self.assertEqual(eu.basemap_pixel_size(2000.0, 1000.0, max_px=4096), (4096, 2048))
+        self.assertEqual(eu.basemap_pixel_size(800.0, 1600.0, max_px=2048), (1024, 2048))
+        self.assertEqual(eu.basemap_pixel_size(0.0, 1000.0, max_px=2048), (2048, 2048))
+
+    def test_raw_argb_blank_and_transparent_detection(self):
+        self.assertTrue(eu.raw_argb_is_transparent(b"\x00" * 64))
+        self.assertTrue(eu.raw_argb_is_blank(b"\x00" * 64))
+        # Solid white tile canvas (all pixels identical) -> blank
+        self.assertFalse(eu.raw_argb_is_transparent(b"\xff\xff\xff\xff" * 16))
+        self.assertTrue(eu.raw_argb_is_blank(b"\xff\xff\xff\xff" * 16))
+        # Two distinct opaque pixels -> valid rendered basemap
+        varied = b"\x40\x80\x50\xff" * 8 + b"\x90\xa0\x70\xff" * 8
+        self.assertFalse(eu.raw_argb_is_transparent(varied))
+        self.assertFalse(eu.raw_argb_is_blank(varied))
 
 
 if __name__ == "__main__":

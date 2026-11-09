@@ -11,7 +11,7 @@ import { state } from './state.js';
 import { isPortableMode, texLoader } from './scene.js';
 import {
   FACADE_TEXTURE_SCALE_MULTIPLIER, SETTINGS_SCHEMA_VERSION, applyThemeDefaultsToSettings, namesWithMapping,
-  settings
+  savePersistedSettings, settings
 } from './settings.js';
 
 // The generated asphalt and paver surfaces, coloured for plazas and paths.
@@ -134,6 +134,60 @@ export async function loadManifest() {
   }
 }
 
+const EXPORT_SYNC_SETTING_KEYS = [
+  'showXyzTiles',
+  'showTerrainTexture',
+  'terrainAnalysisMode',
+  'topoContours',
+  'demZScale',
+  'terrainEdgeFeatherMeters',
+  'rasterAlphaBlending',
+  'atmospherePreset',
+  'islandTransparency',
+  'flattenIslands',
+  'islandPlateauTransition',
+  'assetTheme',
+  'treeRenderMode',
+  'treeRandomize',
+  'treeVariantCount',
+  'treeHeightRandomExpr',
+  'latitude',
+  'dayOfYear'
+];
+
+export function manifestHasInput(key) {
+  const inputs = state.projectManifest?.inputs;
+  if (Array.isArray(inputs)) {
+    return inputs.some((item) => item && item.key === key && !item.empty);
+  }
+  return Boolean(state.projectManifest?.layers?.[key]?.present);
+}
+
+export function applyAtmospherePreset(presetName) {
+  const name = String(presetName || '').trim();
+  if (name === 'Golden Hour Architectural') {
+    settings.timeOfDay = 17.6;
+    settings.atmosphere = 'Cinematic';
+    settings.fogDensity = 0.00045;
+    settings.enableBloom = true;
+  } else if (name === 'Overcast Soft Studio') {
+    settings.timeOfDay = 12.5;
+    settings.atmosphere = 'Clean';
+    settings.fogDensity = 0.00035;
+    settings.enableBloom = false;
+  } else if (name === 'Night Lights & Glow') {
+    settings.timeOfDay = 21.5;
+    settings.atmosphere = 'Cinematic';
+    settings.fogDensity = 0.0005;
+    settings.enableBloom = true;
+  } else if (name === 'Morning Mist') {
+    settings.timeOfDay = 7.4;
+    settings.atmosphere = 'Cinematic';
+    settings.fogDensity = 0.0014;
+    settings.enableBloom = true;
+  }
+}
+
 export function applyManifestDefaults() {
   if (state.manifestDefaultsApplied || !state.projectManifest) return;
   state.manifestDefaultsApplied = true;
@@ -148,13 +202,28 @@ export function applyManifestDefaults() {
       if (raw) persisted = JSON.parse(raw);
     } catch (_) {}
   }
+  const defaults = { ...(state.projectManifest.viewerDefaults || {}), ...(state.projectManifest.analysisDefaults || {}) };
+  if (state.projectManifest.assetTheme && !defaults.assetTheme) defaults.assetTheme = state.projectManifest.assetTheme;
+  const exportedAt = String(state.projectManifest?.exportedAt || '');
+
   if (persisted) {
+    const isNewManifestExport = !isPortableMode && Boolean(exportedAt) && persisted._lastManifestExportedAt !== exportedAt;
     try {
       const schemaVersion = Number(persisted._schemaVersion || 0);
-      const defaults = { ...(state.projectManifest.viewerDefaults || {}), ...(state.projectManifest.analysisDefaults || {}) };
-      if (state.projectManifest.assetTheme && !defaults.assetTheme) defaults.assetTheme = state.projectManifest.assetTheme;
       for (const [key, value] of Object.entries(defaults)) {
         if (key in settings && !(key in persisted) && value !== null && value !== undefined) settings[key] = value;
+      }
+      if (isNewManifestExport) {
+        for (const key of EXPORT_SYNC_SETTING_KEYS) {
+          if (key in defaults && key in settings && defaults[key] !== null && defaults[key] !== undefined) {
+            settings[key] = defaults[key];
+          }
+        }
+        // If no basemap was exported in this run, never keep a stale showXyzTiles flag on.
+        if (!state.projectManifest?.baseMapTexture?.target) {
+          settings.showXyzTiles = false;
+        }
+        applyAtmospherePreset(settings.atmospherePreset);
       }
       if (schemaVersion < SETTINGS_SCHEMA_VERSION) {
         if (!('facadeTextureScale' in persisted)) settings.facadeTextureScale = FACADE_TEXTURE_SCALE_MULTIPLIER;
@@ -171,9 +240,10 @@ export function applyManifestDefaults() {
           settings.buildingMode = 'Auto Smart Massing';
         }
       }
-      if (state.projectManifest?.terrainTexture?.target && state.projectManifest?.layers?.blocks?.present) {
+      const hasDrape = Boolean(state.projectManifest?.terrainTexture?.target || state.projectManifest?.baseMapTexture?.target);
+      if (hasDrape && manifestHasInput('blocks')) {
         if (!('islandTransparency' in persisted) || Number(persisted.islandTransparency) === 0) {
-          settings.islandTransparency = Number(state.projectManifest?.viewerDefaults?.islandTransparency ?? 0.5);
+          settings.islandTransparency = Number(state.projectManifest?.viewerDefaults?.islandTransparency ?? 0.55);
         }
       }
       if (!persisted.assetTheme && state.projectManifest.assetTheme) settings.assetTheme = state.projectManifest.assetTheme;
@@ -181,14 +251,16 @@ export function applyManifestDefaults() {
       if (state.projectManifest.assetTheme) settings.assetTheme = state.projectManifest.assetTheme;
     }
     applyThemeDefaultsToSettings(false);
+    if (isNewManifestExport) savePersistedSettings();
     return;
   }
-  const defaults = { ...(state.projectManifest.viewerDefaults || {}), ...(state.projectManifest.analysisDefaults || {}) };
-  if (state.projectManifest.assetTheme && !defaults.assetTheme) defaults.assetTheme = state.projectManifest.assetTheme;
+
   for (const [key, value] of Object.entries(defaults)) {
     if (key in settings && value !== null && value !== undefined) settings[key] = value;
   }
+  applyAtmospherePreset(settings.atmospherePreset);
   applyThemeDefaultsToSettings(false);
+  if (!isPortableMode && exportedAt) savePersistedSettings();
 }
 
 async function loadTexture(path, repeatX = 1, repeatY = 1) {

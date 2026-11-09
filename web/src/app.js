@@ -224,9 +224,15 @@ document.addEventListener('keydown', (e) => {
 
   if (e.code === 'Escape') {
     if (isModalOpen) { shortcutsModal.classList.add('hidden'); return; }
+    if (state.viewshedPicking) {
+      state.viewshedPicking = false;
+      document.body.classList.remove('picking-point');
+      setStatus('Viewshed cancelled.');
+      return;
+    }
     if (document.body.classList.contains('presentation-mode')) { togglePresentationMode(false); return; }
     if (state.isWalkMode) { walkControls.unlock(); return; }
-    document.querySelectorAll('.dock-panel').forEach(d => d.classList.remove('open'));
+    document.querySelectorAll('.dock-panel').forEach((d) => d.classList.add('hidden'));
     return;
   }
 
@@ -238,13 +244,21 @@ document.addEventListener('keydown', (e) => {
 
   if (e.code === 'KeyL' && !state.isWalkMode && !isModalOpen) {
     e.preventDefault();
-    document.getElementById('layer-dock')?.classList.toggle('open');
+    const target = document.getElementById('layer-dock');
+    if (target) {
+      document.querySelectorAll('.dock-panel').forEach((d) => { if (d !== target) d.classList.add('hidden'); });
+      target.classList.toggle('hidden');
+    }
     return;
   }
 
   if (e.code === 'KeyS' && !state.isWalkMode && !isModalOpen && !e.ctrlKey) {
     e.preventDefault();
-    document.getElementById('scene-dock')?.classList.toggle('open');
+    const target = document.getElementById('scene-dock');
+    if (target) {
+      document.querySelectorAll('.dock-panel').forEach((d) => { if (d !== target) d.classList.add('hidden'); });
+      target.classList.toggle('hidden');
+    }
     return;
   }
 

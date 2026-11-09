@@ -7,7 +7,14 @@ import { t } from '../ui_text.js';
 import {
   LOCAL_X_SIGN, getPolygonRings, geometryBounds, mergeBounds, pointInLocalPolys, pointInRingLocal
 } from '../geo.js';
-import { createAsphaltTexture } from '../textures.js';
+import { createAsphaltTexture, rendererMaxAnisotropy } from '../textures.js';
+import {
+  autoContourInterval,
+  describeTopographyLegend,
+  isDemValueValid,
+  isLocalMetricBounds,
+  sampleTopographicVertexColor
+} from './topography.js';
 import { state } from '../core/state.js';
 import { texLoader, world, terrainSideGroup } from '../core/scene.js';
 import { settings } from '../core/settings.js';
@@ -92,13 +99,22 @@ export function deriveVectorBounds(data) {
   if (candidates.length) {
     return candidates.reduce((acc, b) => acc ? mergeBounds(acc, b) : b, null);
   }
-  const texBounds = state.projectManifest?.terrainTexture?.bounds || state.projectManifest?.baseMapTexture?.bounds;
-  if (texBounds && [texBounds.minX, texBounds.maxX, texBounds.minY, texBounds.maxY].every(Number.isFinite)) {
+  const planBounds = state.projectManifest?.terrainTexture?.bounds;
+  if (isLocalMetricBounds(planBounds)) {
     return {
-      minX: Number(texBounds.minX),
-      maxX: Number(texBounds.maxX),
-      minY: Number(texBounds.minY),
-      maxY: Number(texBounds.maxY)
+      minX: Number(planBounds.minX),
+      maxX: Number(planBounds.maxX),
+      minY: Number(planBounds.minY),
+      maxY: Number(planBounds.maxY)
+    };
+  }
+  const baseBounds = state.projectManifest?.baseMapTexture?.bounds;
+  if (isLocalMetricBounds(baseBounds)) {
+    return {
+      minX: Number(baseBounds.minX),
+      maxX: Number(baseBounds.maxX),
+      minY: Number(baseBounds.minY),
+      maxY: Number(baseBounds.maxY)
     };
   }
   return null;
@@ -150,7 +166,7 @@ function terrainTextureRasterOrientation(image) {
   const rasterYSign = Number.isFinite(resY) && resY !== 0 ? Math.sign(resY) : -1;
   return {
     mirrorX: rasterXSign !== LOCAL_X_SIGN,
-    mirrorY: rasterYSign > 0
+    mirrorY: rasterYSign < 0
   };
 }
 
@@ -196,8 +212,12 @@ function terrainTexturePixelForProjected(x, y, canvasWidth, canvasHeight) {
   const width = Math.max(1e-6, state.bounds.maxX - state.bounds.minX);
   const depth = Math.max(1e-6, state.bounds.maxY - state.bounds.minY);
   const [localX, localZ] = metersToLocal(x, y);
+  // South-East (maxX, minY -> localX = -W/2, localZ = -D/2) maps to canvas (0, 0);
+  // North-West (minX, maxY -> localX = +W/2, localZ = +D/2) maps to (canvasW, canvasH).
+  // With CanvasTexture flipY = true and PlaneGeometry rotated -PI/2 around X,
+  // canvas (0, H) uploads to UV (0, 0) = NE and canvas (W, H) uploads to UV (1, 0) = NW.
   const px = ((localX + width * 0.5) / width) * canvasWidth;
-  const py = ((depth * 0.5 - localZ) / depth) * canvasHeight;
+  const py = ((localZ + depth * 0.5) / depth) * canvasHeight;
   return [px, py];
 }
 
@@ -211,16 +231,16 @@ function terrainTextureAtlasSize(maxSize = 4096) {
 }
 
 function alignTerrainTextureCanvas(sourceCanvas, textureBounds) {
-  if (!state.bounds || !textureBounds) return sourceCanvas;
+  if (!state.bounds || !isLocalMetricBounds(textureBounds)) return sourceCanvas;
   const terrainWidth = Math.max(1e-6, state.bounds.maxX - state.bounds.minX);
   const terrainDepth = Math.max(1e-6, state.bounds.maxY - state.bounds.minY);
   const texWidth = Math.max(1e-6, textureBounds.maxX - textureBounds.minX);
   const texDepth = Math.max(1e-6, textureBounds.maxY - textureBounds.minY);
   const sameExtent =
-    Math.abs(textureBounds.minX - state.bounds.minX) <= terrainWidth * 0.001 &&
-    Math.abs(textureBounds.maxX - state.bounds.maxX) <= terrainWidth * 0.001 &&
-    Math.abs(textureBounds.minY - state.bounds.minY) <= terrainDepth * 0.001 &&
-    Math.abs(textureBounds.maxY - state.bounds.maxY) <= terrainDepth * 0.001;
+    Math.abs(textureBounds.minX - state.bounds.minX) <= terrainWidth * 0.002 &&
+    Math.abs(textureBounds.maxX - state.bounds.maxX) <= terrainWidth * 0.002 &&
+    Math.abs(textureBounds.minY - state.bounds.minY) <= terrainDepth * 0.002 &&
+    Math.abs(textureBounds.maxY - state.bounds.maxY) <= terrainDepth * 0.002;
   if (sameExtent) return sourceCanvas;
 
   const [atlasW, atlasH] = terrainTextureAtlasSize();
@@ -228,21 +248,44 @@ function alignTerrainTextureCanvas(sourceCanvas, textureBounds) {
   atlas.width = atlasW;
   atlas.height = atlasH;
   const ctx = atlas.getContext('2d');
-  ctx.fillStyle = settings.terrainOutsideColor || '#edf2ef';
-  ctx.fillRect(0, 0, atlasW, atlasH);
+  if (settings.rasterAlphaBlending === false) {
+    ctx.fillStyle = settings.terrainOutsideColor || '#edf2ef';
+    ctx.fillRect(0, 0, atlasW, atlasH);
+  } else {
+    ctx.clearRect(0, 0, atlasW, atlasH);
+  }
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  const [xA, yA] = terrainTexturePixelForProjected(textureBounds.minX, textureBounds.maxY, atlasW, atlasH);
-  const [xB, yB] = terrainTexturePixelForProjected(textureBounds.maxX, textureBounds.minY, atlasW, atlasH);
-  const dx = Math.min(xA, xB);
-  const dy = Math.min(yA, yB);
-  const dw = Math.abs(xB - xA);
-  const dh = Math.abs(yB - yA);
+  const [xNE, yNE] = terrainTexturePixelForProjected(textureBounds.maxX, textureBounds.maxY, atlasW, atlasH);
+  const [xSW, ySW] = terrainTexturePixelForProjected(textureBounds.minX, textureBounds.minY, atlasW, atlasH);
+  const dx = Math.min(xNE, xSW);
+  const dy = Math.min(yNE, ySW);
+  const dw = Math.abs(xSW - xNE);
+  const dh = Math.abs(ySW - yNE);
   if (dw < 1 || dh < 1 || texWidth <= 0 || texDepth <= 0) return sourceCanvas;
 
   ctx.drawImage(sourceCanvas, dx, dy, dw, dh);
   return atlas;
+}
+
+function adoptBoundsIfFallback(candidateBounds) {
+  if (!isLocalMetricBounds(candidateBounds)) return;
+  const isFallbackBounds = !state.bounds || (
+    state.bounds.minX === -500 && state.bounds.maxX === 500 &&
+    state.bounds.minY === -500 && state.bounds.maxY === 500
+  );
+  if (!isFallbackBounds) return;
+  state.bounds = { ...candidateBounds };
+  state.centerX = (candidateBounds.minX + candidateBounds.maxX) / 2;
+  state.centerY = (candidateBounds.minY + candidateBounds.maxY) / 2;
+  if (state.demSampler?.flat) {
+    state.demSampler.bounds = { ...candidateBounds };
+    state.demSampler.originX = candidateBounds.minX;
+    state.demSampler.originY = candidateBounds.minY;
+    state.demSampler.resX = Math.max(1, candidateBounds.maxX - candidateBounds.minX);
+    state.demSampler.resY = Math.max(1, candidateBounds.maxY - candidateBounds.minY);
+  }
 }
 
 export async function loadTerrainTextureFromGeoTiff() {
@@ -260,32 +303,23 @@ export async function loadTerrainTextureFromGeoTiff() {
   const outW = Math.max(1, Math.round(w * scale));
   const outH = Math.max(1, Math.round(h * scale));
   const samples = image.getSamplesPerPixel ? image.getSamplesPerPixel() : 1;
+  const noDataVal = image.getGDALNoData ? image.getGDALNoData() : null;
+  const noDataNum = noDataVal !== null && noDataVal !== undefined && noDataVal !== '' ? Number(noDataVal) : NaN;
   const raster = await image.readRasters({ interleave: true, width: outW, height: outH });
   const orientation = terrainTextureRasterOrientation(image);
-  const textureBounds = geoTiffImageBounds(image);
-  if (textureBounds) {
-    const isFallbackBounds = !state.bounds || (
-      state.bounds.minX === -500 && state.bounds.maxX === 500 &&
-      state.bounds.minY === -500 && state.bounds.maxY === 500
-    );
-    if (isFallbackBounds) {
-      state.bounds = { ...textureBounds };
-      state.centerX = (textureBounds.minX + textureBounds.maxX) / 2;
-      state.centerY = (textureBounds.minY + textureBounds.maxY) / 2;
-      if (state.demSampler?.flat) {
-        state.demSampler.bounds = { ...textureBounds };
-        state.demSampler.originX = textureBounds.minX;
-        state.demSampler.originY = textureBounds.minY;
-        state.demSampler.resX = Math.max(1, textureBounds.maxX - textureBounds.minX);
-        state.demSampler.resY = Math.max(1, textureBounds.maxY - textureBounds.minY);
-      }
-    }
-  }
+  const manifestBounds = state.projectManifest?.terrainTexture?.bounds;
+  const rawBounds = geoTiffImageBounds(image);
+  const textureBounds = isLocalMetricBounds(rawBounds)
+    ? rawBounds
+    : (isLocalMetricBounds(manifestBounds) ? manifestBounds : null);
+  adoptBoundsIfFallback(textureBounds);
+
   const sourceCanvas = document.createElement('canvas');
   sourceCanvas.width = outW;
   sourceCanvas.height = outH;
   const ctx = sourceCanvas.getContext('2d');
   const img = ctx.createImageData(outW, outH);
+  const useAlphaNodata = settings.rasterAlphaBlending !== false && Number.isFinite(noDataNum);
   for (let y = 0; y < outH; y++) {
     const srcY = orientation.mirrorY ? outH - 1 - y : y;
     for (let x = 0; x < outW; x++) {
@@ -296,7 +330,10 @@ export async function loadTerrainTextureFromGeoTiff() {
       const r = samples >= 3 ? raster[src] : gray;
       const g = samples >= 3 ? raster[src + 1] : gray;
       const b = samples >= 3 ? raster[src + 2] : gray;
-      const a = samples >= 4 ? raster[src + 3] : 255;
+      let a = samples >= 4 ? raster[src + 3] : 255;
+      if (samples < 4 && useAlphaNodata && Math.abs(Number(r) - noDataNum) <= 1e-3) {
+        a = 0;
+      }
       img.data[dst] = applyTone(Number(r) || 0);
       img.data[dst + 1] = applyTone(Number(g) || 0);
       img.data[dst + 2] = applyTone(Number(b) || 0);
@@ -306,11 +343,11 @@ export async function loadTerrainTextureFromGeoTiff() {
   ctx.putImageData(img, 0, 0);
   const canvas = alignTerrainTextureCanvas(sourceCanvas, textureBounds);
   const tex = new THREE.CanvasTexture(canvas);
-  // The canvas is normalized to the corrected local map axes; terrain UVs use it directly.
-  tex.flipY = false;
+  tex.flipY = true;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = rendererMaxAnisotropy();
   tex.needsUpdate = true;
   return tex;
 }
@@ -318,13 +355,54 @@ export async function loadTerrainTextureFromGeoTiff() {
 export async function loadBaseMapTexture() {
   const target = state.projectManifest?.baseMapTexture?.target;
   if (!target || !settings.showXyzTiles) return null;
-  const texture = await new Promise((resolve, reject) => {
+  const rawTex = await new Promise((resolve, reject) => {
     texLoader.load(`../data/${target}`, resolve, undefined, reject);
   });
-  texture.flipY = false;
+  const imageEl = rawTex.image;
+  const srcW = Math.max(1, Number(imageEl?.naturalWidth || imageEl?.width || 1024));
+  const srcH = Math.max(1, Number(imageEl?.naturalHeight || imageEl?.height || 1024));
+  const maxSize = 4096;
+  const scale = Math.min(1, maxSize / Math.max(srcW, srcH));
+  const outW = Math.max(1, Math.round(srcW * scale));
+  const outH = Math.max(1, Math.round(srcH * scale));
+
+  const rawBounds = state.projectManifest?.baseMapTexture?.bounds;
+  const baseBounds = isLocalMetricBounds(rawBounds) ? rawBounds : null;
+  adoptBoundsIfFallback(baseBounds);
+
+  const sourceCanvas = document.createElement('canvas');
+  sourceCanvas.width = outW;
+  sourceCanvas.height = outH;
+  const ctx = sourceCanvas.getContext('2d');
+  // QGIS basemap.png is North-up: (0,0) = NW, (W,0) = NE, (0,H) = SW, (W,H) = SE.
+  // PlaneGeometry rotated -PI/2 around X with CanvasTexture (flipY = true) places
+  // SE at canvas (0,0), SW at (W,0), NE at (0,H), and NW at (W,H), so flip Y and
+  // mirror X when LOCAL_X_SIGN < 0.
+  ctx.save();
+  ctx.translate(LOCAL_X_SIGN < 0 ? outW : 0, outH);
+  ctx.scale(LOCAL_X_SIGN < 0 ? -1 : 1, -1);
+  ctx.drawImage(imageEl, 0, 0, outW, outH);
+  ctx.restore();
+  rawTex.dispose();
+
+  if (Math.abs(settings.terrainTextureBrightness - 1) > 1e-3 || Math.abs(settings.terrainTextureContrast - 1) > 1e-3) {
+    const imgData = ctx.getImageData(0, 0, outW, outH);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = applyTone(d[i]);
+      d[i + 1] = applyTone(d[i + 1]);
+      d[i + 2] = applyTone(d[i + 2]);
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  const canvas = alignTerrainTextureCanvas(sourceCanvas, baseBounds);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.flipY = true;
   texture.wrapS = THREE.ClampToEdgeWrapping;
   texture.wrapT = THREE.ClampToEdgeWrapping;
   texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = rendererMaxAnisotropy();
   texture.needsUpdate = true;
   return texture;
 }
@@ -337,8 +415,7 @@ function demHeightAtProjected(x, y, fallback = 0) {
   if (px < 0 || px >= state.demSampler.width || py < 0 || py >= state.demSampler.height) return fallback;
   const idx = py * state.demSampler.width + px;
   const v = state.demSampler.raster[idx];
-  if (!Number.isFinite(v)) return fallback;
-  if (state.demSampler.noData !== null && String(v) === String(state.demSampler.noData)) return fallback;
+  if (!isDemValueValid(v, state.demSampler.noData)) return fallback;
   return v;
 }
 
@@ -354,8 +431,7 @@ function demHeightMedianAtProjected(x, y, fallback = null, radius = 1) {
       const sy = py + dy;
       if (sx < 0 || sx >= state.demSampler.width || sy < 0 || sy >= state.demSampler.height) continue;
       const v = state.demSampler.raster[sy * state.demSampler.width + sx];
-      if (!Number.isFinite(v)) continue;
-      if (state.demSampler.noData !== null && String(v) === String(state.demSampler.noData)) continue;
+      if (!isDemValueValid(v, state.demSampler.noData)) continue;
       values.push(v);
     }
   }
@@ -398,12 +474,19 @@ export async function loadProjectDem() {
     const pxB = Math.floor((state.bounds.maxX - originXFull) / resX);
     const pyA = Math.floor((state.bounds.minY - originYFull) / resY);
     const pyB = Math.floor((state.bounds.maxY - originYFull) / resY);
-    minPx = Math.max(0, Math.min(pxA, pxB) - 20);
-    maxPx = Math.min(wFull - 1, Math.max(pxA, pxB) + 20);
-    minPy = Math.max(0, Math.min(pyA, pyB) - 20);
-    maxPy = Math.min(hFull - 1, Math.max(pyA, pyB) + 20);
+    const rawMinX = Math.min(pxA, pxB);
+    const rawMaxX = Math.max(pxA, pxB);
+    const rawMinY = Math.min(pyA, pyB);
+    const rawMaxY = Math.max(pyA, pyB);
+    if (rawMaxX < 0 || rawMinX >= wFull || rawMaxY < 0 || rawMinY >= hFull) {
+      throw new Error('DEM extent does not overlap scene bounds (possible CRS mismatch)');
+    }
+    minPx = Math.max(0, rawMinX - 20);
+    maxPx = Math.min(wFull - 1, rawMaxX + 20);
+    minPy = Math.max(0, rawMinY - 20);
+    maxPy = Math.min(hFull - 1, rawMaxY + 20);
   }
-    const winMinX = Math.max(0, Math.min(minPx, maxPx));
+  const winMinX = Math.max(0, Math.min(minPx, maxPx));
   const winMaxX = Math.min(wFull - 1, Math.max(minPx, maxPx));
   const winMinY = Math.max(0, Math.min(minPy, maxPy));
   const winMaxY = Math.min(hFull - 1, Math.max(minPy, maxPy));
@@ -427,16 +510,32 @@ export async function loadProjectDem() {
   setStatus(`${t('demLoaded')} (mydem.tif).`);
 }
 
-function createRoiMaskTexture(width, depth) {
+function roiCoversFullScene(roi, width, depth) {
+  if (!roi?.features?.length || !state.bounds || width <= 0 || depth <= 0) return false;
+  const b = geometryBounds(roi.features);
+  if (!b) return false;
+  const fullBox =
+    Math.abs(b.minX - state.bounds.minX) <= width * 0.005 &&
+    Math.abs(b.maxX - state.bounds.maxX) <= width * 0.005 &&
+    Math.abs(b.minY - state.bounds.minY) <= depth * 0.005 &&
+    Math.abs(b.maxY - state.bounds.maxY) <= depth * 0.005;
+  if (!fullBox || roi.features.length !== 1) return false;
+  const polys = getPolygonRings(roi.features[0].geometry);
+  if (polys.length !== 1 || polys[0].length !== 1) return false;
+  const ring = polys[0][0];
+  return ring.length >= 4 && ring.length <= 6;
+}
+
+function createRoiMaskTexture(width, depth, featherMeters = 0) {
   const roi = state.layerDataCache?.roi;
   if (!roi || !roi.features || !roi.features.length) return null;
   const size = 1024;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, size, size);
+  const drawCanvas = document.createElement('canvas');
+  drawCanvas.width = size;
+  drawCanvas.height = size;
+  const dctx = drawCanvas.getContext('2d');
+  dctx.fillStyle = '#000000';
+  dctx.fillRect(0, 0, size, size);
 
   const toPixel = (x, z) => {
     const u = (x + width * 0.5) / width;
@@ -444,38 +543,69 @@ function createRoiMaskTexture(width, depth) {
     return [u * size, v * size];
   };
 
-  ctx.fillStyle = '#ffffff';
+  dctx.fillStyle = '#ffffff';
   for (const f of roi.features) {
     for (const poly of getPolygonRings(f.geometry)) {
       if (!poly.length) continue;
-      ctx.beginPath();
+      dctx.beginPath();
       poly.forEach((ring) => {
         if (!ring || ring.length < 3) return;
         ring.forEach((c, i) => {
           const [lx, lz] = metersToLocal(c[0], c[1]);
           const [px, py] = toPixel(lx, lz);
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          if (i === 0) dctx.moveTo(px, py); else dctx.lineTo(px, py);
         });
-        ctx.closePath();
+        dctx.closePath();
       });
-      ctx.fill('evenodd');
+      dctx.fill('evenodd');
     }
   }
 
-  const tex = new THREE.CanvasTexture(canvas);
+  let finalCanvas = drawCanvas;
+  const spanM = Math.max(1, Math.max(width, depth));
+  const blurPx = settings.rasterAlphaBlending !== false
+    ? Math.max(0, Math.min(28, (Math.max(0, Number(featherMeters) || 0) / spanM) * size * 0.5))
+    : 0;
+  if (blurPx >= 0.75) {
+    const blurred = document.createElement('canvas');
+    blurred.width = size;
+    blurred.height = size;
+    const bctx = blurred.getContext('2d');
+    bctx.fillStyle = '#000000';
+    bctx.fillRect(0, 0, size, size);
+    bctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+    bctx.drawImage(drawCanvas, 0, 0);
+    bctx.filter = 'none';
+    finalCanvas = blurred;
+  }
+
+  const tex = new THREE.CanvasTexture(finalCanvas);
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.needsUpdate = true;
   return tex;
 }
 
+function applyDemZScale(rawZ) {
+  if (!Number.isFinite(rawZ) || state.demSampler?.flat) return rawZ;
+  const zScale = Math.max(0.1, Math.min(5.0, Number(settings.demZScale) || 1.0));
+  if (Math.abs(zScale - 1.0) <= 1e-4) return rawZ;
+  const pivot = Number.isFinite(state.terrainHeightStats?.rawMedian)
+    ? state.terrainHeightStats.rawMedian
+    : (Number.isFinite(state.terrainHeightStats?.median)
+      ? state.terrainHeightStats.median
+      : (Number.isFinite(state.terrainHeightStats?.rawAvg)
+        ? state.terrainHeightStats.rawAvg
+        : (Number.isFinite(state.terrainHeightStats?.avg) ? state.terrainHeightStats.avg : 0)));
+  return pivot + (rawZ - pivot) * zScale;
+}
+
 function edgeHeightAt(localX, localZ, fallback) {
+  const cached = terrainSurfaceCacheYAt(localX, localZ);
+  if (cached !== null) return cached;
   const [wx, wy] = localToMeters(localX, localZ);
-  let z = demHeightMedianAtProjected(wx, wy, null, 2);
-  if (z === null) z = fallback;
-  const lo = Number.isFinite(state.terrainHeightStats.p02) ? state.terrainHeightStats.p02 : fallback - 20;
-  const hi = Number.isFinite(state.terrainHeightStats.p98) ? state.terrainHeightStats.p98 : fallback + 20;
-  return Math.max(lo, Math.min(hi, z));
+  const z = robustTerrainHeightAtProjected(wx, wy, null);
+  return z !== null ? z : fallback;
 }
 
 function smoothSideLineHeights(points, fallbackHeight) {
@@ -491,12 +621,19 @@ function smoothSideLineHeights(points, fallbackHeight) {
 }
 
 function robustTerrainHeightAtProjected(x, y, fallback) {
-  const base = Number.isFinite(fallback) ? fallback : (Number.isFinite(state.terrainHeightStats.avg) ? state.terrainHeightStats.avg : 0);
+  const rawAvg = Number.isFinite(state.terrainHeightStats?.rawAvg)
+    ? state.terrainHeightStats.rawAvg
+    : (Number.isFinite(state.terrainHeightStats?.avg) ? state.terrainHeightStats.avg : 0);
+  const base = Number.isFinite(fallback) ? fallback : rawAvg;
   let z = demHeightMedianAtProjected(x, y, null, 1);
-  if (z === null) z = base;
-  const lo = Number.isFinite(state.terrainHeightStats.p02) ? state.terrainHeightStats.p02 : base - 20;
-  const hi = Number.isFinite(state.terrainHeightStats.p98) ? state.terrainHeightStats.p98 : base + 20;
-  return Math.max(lo, Math.min(hi, z));
+  if (z === null) return fallback === null ? null : applyDemZScale(base);
+  const med = Number.isFinite(state.terrainHeightStats?.rawMedian)
+    ? state.terrainHeightStats.rawMedian
+    : (Number.isFinite(state.terrainHeightStats?.median) ? state.terrainHeightStats.median : base);
+  const mad = Math.max(1, Number(state.terrainHeightStats?.rawMad ?? state.terrainHeightStats?.mad) || 1);
+  const glitchGuard = Math.max(350, mad * 14);
+  z = Math.max(med - glitchGuard, Math.min(med + glitchGuard, z));
+  return applyDemZScale(z);
 }
 
 function terrainHeightStatsFromPositions(pos) {
@@ -990,6 +1127,70 @@ function applyIslandPlateaus(pos, segments, width, depth, blocksFc, transitionM)
   pos.needsUpdate = true;
 }
 
+export function refreshTopographyLegend() {
+  if (typeof document === 'undefined') return;
+  const el = document.getElementById('topo-legend');
+  if (!el) return;
+  const stats = state.terrainHeightStats || { min: 0, max: 0 };
+  const mode = settings.terrainAnalysisMode || 'Texture';
+  const contourMode = settings.topoContours || 'Auto';
+  const info = describeTopographyLegend(mode, stats.min, stats.max, contourMode);
+  if (!info) {
+    el.classList.add('hidden');
+    el.replaceChildren();
+    return;
+  }
+  el.replaceChildren();
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'topo-legend-title';
+  titleEl.textContent = info.title;
+  el.appendChild(titleEl);
+
+  if (info.gradientCss) {
+    const barEl = document.createElement('div');
+    barEl.className = 'topo-legend-bar';
+    barEl.style.background = info.gradientCss;
+    el.appendChild(barEl);
+
+    if (info.minLabel || info.midLabel || info.maxLabel) {
+      const labelsEl = document.createElement('div');
+      labelsEl.className = 'topo-legend-labels';
+      for (const txt of [info.minLabel, info.midLabel, info.maxLabel]) {
+        const span = document.createElement('span');
+        span.textContent = txt || '';
+        labelsEl.appendChild(span);
+      }
+      el.appendChild(labelsEl);
+    }
+  }
+
+  if (info.swatches && info.swatches.length) {
+    const gridEl = document.createElement('div');
+    gridEl.className = 'topo-legend-swatches';
+    for (const sw of info.swatches) {
+      const chip = document.createElement('span');
+      chip.className = 'topo-legend-swatch';
+      const dot = document.createElement('i');
+      dot.style.background = sw.color;
+      const lbl = document.createElement('b');
+      lbl.textContent = sw.label;
+      chip.append(dot, lbl);
+      gridEl.appendChild(chip);
+    }
+    el.appendChild(gridEl);
+  }
+
+  if (info.contourNote) {
+    const noteEl = document.createElement('div');
+    noteEl.className = 'topo-legend-note';
+    noteEl.textContent = info.contourNote;
+    el.appendChild(noteEl);
+  }
+
+  el.classList.remove('hidden');
+}
+
 export async function buildTerrain(blocksFc, buildToken = state.sceneBuildToken) {
   const width = state.bounds.maxX - state.bounds.minX;
   const depth = state.bounds.maxY - state.bounds.minY;
@@ -1035,10 +1236,13 @@ export async function buildTerrain(blocksFc, buildToken = state.sceneBuildToken)
     p02: percentile(0.02, zMin),
     p98: percentile(0.98, zMax),
     median: medianZ,
-    mad: madZ
+    mad: madZ,
+    rawMedian: medianZ,
+    rawAvg: avgZ,
+    rawMad: madZ
   };
-  const lowFloor = medianZ - 3 * madZ;
 
+  const scaledAvgZ = applyDemZScale(avgZ);
   const roiPolyCache = roiLocalPolygons();
   const hasRoiCache = roiPolyCache.length > 0;
   for (let i = 0; i < pos.count; i++) {
@@ -1046,23 +1250,28 @@ export async function buildTerrain(blocksFc, buildToken = state.sceneBuildToken)
     const ly = pos.getY(i);
     const [wx, wy] = localToMeters(lx, -ly);
     let z = robustTerrainHeightAtProjected(wx, wy, avgZ);
-    if (z === null) z = avgZ;
+    if (z === null) z = scaledAvgZ;
     if (hasRoiCache && !pointInRoiLocal(lx, -ly, roiPolyCache)) {
-      const outsideZ = demHeightMedianAtProjected(wx, wy, avgZ, 3);
-      z = Number.isFinite(outsideZ) ? outsideZ : avgZ;
-    }
-    if (z < lowFloor) {
-      const repaired = demHeightMedianAtProjected(wx, wy, lowFloor, 3);
-      z = Number.isFinite(repaired) && repaired >= lowFloor ? repaired : lowFloor;
+      const outsideRaw = demHeightMedianAtProjected(wx, wy, avgZ, 3);
+      z = applyDemZScale(Number.isFinite(outsideRaw) ? outsideRaw : avgZ);
     }
     const edgeBlend = terrainVertexBoundaryBlend(lx, ly, width, depth);
     if (edgeBlend > 0) {
-      const smoothZ = demHeightMedianAtProjected(wx, wy, z, 3);
+      const smoothRaw = demHeightMedianAtProjected(wx, wy, null, 3);
+      const smoothZ = smoothRaw !== null ? applyDemZScale(smoothRaw) : z;
       z = z * (1 - edgeBlend) + smoothZ * edgeBlend;
     }
     pos.setZ(i, z);
   }
-  limitTerrainBoundarySpikes(pos, segments, width, depth, avgZ, roiPolyCache);
+
+  const preSmoothStats = terrainHeightStatsFromPositions(pos);
+  state.terrainHeightStats = {
+    ...preSmoothStats,
+    rawMedian: medianZ,
+    rawAvg: avgZ,
+    rawMad: madZ
+  };
+  limitTerrainBoundarySpikes(pos, segments, width, depth, scaledAvgZ, roiPolyCache);
   smoothTerrainSurface(pos, segments, width, depth);
   if (shouldApplyIslandPlateaus(blocksFc)) {
     applyIslandPlateaus(pos, segments, width, depth, blocksFc, settings.islandPlateauTransition);
@@ -1071,95 +1280,189 @@ export async function buildTerrain(blocksFc, buildToken = state.sceneBuildToken)
     invalidatePlateauIndex();
   }
   const finalStats = terrainHeightStatsFromPositions(pos);
-  state.terrainHeightStats = finalStats;
+  state.terrainHeightStats = {
+    ...finalStats,
+    rawMedian: medianZ,
+    rawAvg: avgZ,
+    rawMad: madZ
+  };
   zMin = finalStats.min;
   zMax = finalStats.max;
   buildTerrainSurfaceCache(pos, segments, width, depth);
   geo.computeVertexNormals();
-  const useBaseMapTexture = settings.showXyzTiles && state.baseMapTexture;
-  const useRasterTexture = !useBaseMapTexture && isRasterTextureMode() && settings.showTerrainTexture && state.terrainTexture;
-  const useTopoTint = settings.terrainAnalysisMode && settings.terrainAnalysisMode !== 'Texture';
+
+  const elevAttr = new Float32Array(pos.count);
+  for (let i = 0; i < pos.count; i++) {
+    elevAttr[i] = pos.getZ(i);
+  }
+  geo.setAttribute('aTopoElev', new THREE.BufferAttribute(elevAttr, 1));
+
+  const useBaseMapTexture = Boolean(settings.showXyzTiles && state.baseMapTexture);
+  const useRasterTexture = Boolean(!useBaseMapTexture && isRasterTextureMode() && settings.showTerrainTexture && state.terrainTexture);
+  const analysisMode = settings.terrainAnalysisMode || 'Texture';
+  const useTopoTint = Boolean(analysisMode && analysisMode !== 'Texture');
+
   if (useTopoTint) {
-    const colors = [];
+    const colors = new Float32Array(pos.count * 3);
     const normals = geo.attributes.normal;
-    const blendWithDrape = Boolean(useRasterTexture || useBaseMapTexture);
-    const white = new THREE.Color(0xffffff);
+    const tmpColor = new THREE.Color();
     for (let i = 0; i < pos.count; i++) {
-      const z = pos.getZ(i);
-      let color;
-      if (settings.terrainAnalysisMode === 'Slope tint') {
-        const steep = 1 - Math.max(0, Math.min(1, normals.getZ(i)));
-        color = new THREE.Color().setHSL(0.33 - steep * 0.33, 0.72, 0.46 + steep * 0.10);
-      } else {
-        const tZ = (z - zMin) / Math.max(1e-6, zMax - zMin);
-        color = new THREE.Color().setHSL(0.58 - tZ * 0.45, 0.62, 0.42 + tZ * 0.18);
-      }
-      if (blendWithDrape) color.lerp(white, 0.25);
-      colors.push(color.r, color.g, color.b);
+      const [sr, sg, sb] = sampleTopographicVertexColor({
+        mode: analysisMode,
+        z: pos.getZ(i),
+        zMin,
+        zMax,
+        nx: normals.getX(i),
+        ny: normals.getY(i),
+        nz: normals.getZ(i),
+        localXSign: LOCAL_X_SIGN
+      });
+      tmpColor.setRGB(sr, sg, sb, THREE.SRGBColorSpace);
+      const o = i * 3;
+      colors[o] = tmpColor.r;
+      colors[o + 1] = tmpColor.g;
+      colors[o + 2] = tmpColor.b;
     }
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   }
 
-  const groundTex = useBaseMapTexture
-    ? state.baseMapTexture
-    : (useRasterTexture
-      ? state.terrainTexture
-    : (settings.pavementStyle === 'Asphalt'
-      ? createAsphaltTexture()
-      : await textureFromSet('pavement', settings.pavementStyle,
-        width / Math.max(2, settings.terrainTileMeters || 60),
-        depth / Math.max(2, settings.terrainTileMeters || 60))));
+  let groundTex = null;
+  if (!useTopoTint) {
+    groundTex = useBaseMapTexture
+      ? state.baseMapTexture
+      : (useRasterTexture
+        ? state.terrainTexture
+        : (settings.pavementStyle === 'Asphalt'
+          ? createAsphaltTexture()
+          : await textureFromSet('pavement', settings.pavementStyle,
+            width / Math.max(2, settings.terrainTileMeters || 60),
+            depth / Math.max(2, settings.terrainTileMeters || 60))));
+  }
   if (isSceneBuildStale(buildToken)) {
     geo.dispose();
     return false;
   }
+
+  const fullSceneRoi = roiCoversFullScene(state.layerDataCache?.roi, width, depth);
+  const roiMaskTexture = fullSceneRoi
+    ? null
+    : createRoiMaskTexture(width, depth, settings.terrainEdgeFeatherMeters);
   const terrainOpacity = useRasterTexture ? settings.terrainTextureOpacity : 1;
-  const roiMaskTexture = createRoiMaskTexture(width, depth);
   const clipTerrainToRoi = !settings.showOutsideRoiTerrain && !!roiMaskTexture;
-  const keepDrapeUnderTint = useTopoTint && (useRasterTexture || useBaseMapTexture);
   const maskTextureToRoi = settings.showOutsideRoiTerrain && !useTopoTint && !!roiMaskTexture && !!groundTex;
+
+  const elevSpan = Math.max(0, zMax - zMin);
+  const contourSetting = settings.topoContours || 'Auto';
+  const contoursActive =
+    elevSpan >= 0.5 &&
+    (contourSetting === 'Always on' ||
+      (contourSetting !== 'Off' && useTopoTint && analysisMode !== 'Aspect'));
+  const contourIntervals = autoContourInterval(elevSpan);
+  const needsTopoShader = maskTextureToRoi || contoursActive;
+
   const materialOptions = {
-    color: maskTextureToRoi ? new THREE.Color(settings.terrainOutsideColor || '#edf2ef') : 0xffffff,
-    map: (useTopoTint && !keepDrapeUnderTint) || maskTextureToRoi ? null : groundTex,
+    color: 0xffffff,
+    map: useTopoTint ? null : groundTex,
     alphaMap: clipTerrainToRoi ? roiMaskTexture : null,
     alphaTest: clipTerrainToRoi ? 0.02 : 0,
     vertexColors: useTopoTint,
     transparent: clipTerrainToRoi || (!maskTextureToRoi && terrainOpacity < 1),
     opacity: maskTextureToRoi ? 1 : terrainOpacity,
-    roughness: (useRasterTexture || useBaseMapTexture) ? 0.82 : 0.95,
+    roughness: useTopoTint ? 0.90 : ((useRasterTexture || useBaseMapTexture) ? 0.82 : 0.95),
     metalness: 0.02,
     depthWrite: true
   };
   const mat = new THREE.MeshStandardMaterial(materialOptions);
+  mat.userData.roiMaskTexture = roiMaskTexture;
+
+  if (needsTopoShader) {
+    mat.extensions = { ...(mat.extensions || {}), derivatives: true };
+    const contourHex = (!useTopoTint && !useBaseMapTexture && !useRasterTexture && settings.pavementStyle === 'Asphalt')
+      ? '#dfd2ba'
+      : '#3f3022';
+    const outsideColor = new THREE.Color(settings.terrainOutsideColor || '#edf2ef');
+    const contourColor = new THREE.Color(contourHex);
+    mat.customProgramCacheKey = () => 'planx-terrain-topo-v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uRoiMaskTex = { value: roiMaskTexture };
+      shader.uniforms.uUseRoiOutsideMask = { value: maskTextureToRoi ? 1.0 : 0.0 };
+      shader.uniforms.uInsideOpacity = { value: terrainOpacity };
+      shader.uniforms.uOutsideColor = { value: outsideColor };
+      shader.uniforms.uContoursEnabled = { value: contoursActive ? 1.0 : 0.0 };
+      shader.uniforms.uContourMinor = { value: contourIntervals.minor };
+      shader.uniforms.uContourMajor = { value: contourIntervals.major };
+      shader.uniforms.uContourColor = { value: contourColor };
+
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+attribute float aTopoElev;
+varying float vTopoElev;
+varying vec2 vTopoUv;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+vTopoElev = aTopoElev;
+vTopoUv = uv;`
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+uniform sampler2D uRoiMaskTex;
+uniform float uUseRoiOutsideMask;
+uniform float uInsideOpacity;
+uniform vec3 uOutsideColor;
+uniform float uContoursEnabled;
+uniform float uContourMinor;
+uniform float uContourMajor;
+uniform vec3 uContourColor;
+varying float vTopoElev;
+varying vec2 vTopoUv;`
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+if (uUseRoiOutsideMask > 0.5) {
+  float roiWeight = clamp(texture2D(uRoiMaskTex, vTopoUv).r * uInsideOpacity, 0.0, 1.0);
+  diffuseColor.rgb = mix(uOutsideColor, diffuseColor.rgb, roiWeight);
+}
+if (uContoursEnabled > 0.5) {
+  float fw = fwidth(vTopoElev);
+  if (fw > 0.0001) {
+    float slopeFade = smoothstep(0.0002, 0.0015, fw);
+    float pxMinor = (abs(fract(vTopoElev / uContourMinor + 0.5) - 0.5) * uContourMinor) / fw;
+    float minorVis = slopeFade * (1.0 - smoothstep(uContourMinor * 0.25, uContourMinor * 0.48, fw));
+    float minorLine = (1.0 - smoothstep(0.35, 1.35, pxMinor)) * 0.32 * minorVis;
+
+    float pxMajor = (abs(fract(vTopoElev / uContourMajor + 0.5) - 0.5) * uContourMajor) / fw;
+    float majorVis = slopeFade * (1.0 - smoothstep(uContourMajor * 0.25, uContourMajor * 0.48, fw));
+    float majorLine = (1.0 - smoothstep(0.55, 1.75, pxMajor)) * 0.65 * majorVis;
+
+    float contourAlpha = max(minorLine, majorLine);
+    diffuseColor.rgb = mix(diffuseColor.rgb, uContourColor, contourAlpha);
+  }
+}`
+        );
+    };
+  }
+
   state.terrainMesh = new THREE.Mesh(geo, mat);
   state.terrainMesh.rotation.x = -Math.PI / 2;
   state.terrainMesh.receiveShadow = true;
   state.terrainMesh.renderOrder = -30;
   world.add(state.terrainMesh);
-  if (maskTextureToRoi) {
-    const overlayMat = new THREE.MeshStandardMaterial({
-      map: groundTex,
-      alphaMap: roiMaskTexture,
-      alphaTest: 0.02,
-      transparent: true,
-      opacity: terrainOpacity,
-      roughness: (useRasterTexture || useBaseMapTexture) ? 0.82 : 0.95,
-      metalness: 0.02,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1
-    });
-    state.terrainOverlayMesh = new THREE.Mesh(geo.clone(), overlayMat);
-    state.terrainOverlayMesh.rotation.x = -Math.PI / 2;
-    state.terrainOverlayMesh.receiveShadow = false;
-    state.terrainOverlayMesh.renderOrder = -29;
-    world.add(state.terrainOverlayMesh);
-  }
+  state.terrainOverlayMesh = null;
+
   buildTerrainSideSkirt(width, depth, zMin, finalStats.avg);
   _lastTerrainY = finalStats.avg;   // stable terrain height for the fallback path
+  refreshTopographyLegend();
   const terrainLabel = state.demSampler?.flat ? 'Flat terrain plane' : 'mydem.tif';
-  setStatus(`${t('demLoaded')} (${terrainLabel}). Z: ${zMin.toFixed(1)} - ${zMax.toFixed(1)} m`);
+  const viewSuffix = useTopoTint ? ` · ${analysisMode}` : (useBaseMapTexture ? ' · QGIS basemap' : '');
+  setStatus(`${t('demLoaded')} (${terrainLabel}${viewSuffix}). Z: ${zMin.toFixed(1)} - ${zMax.toFixed(1)} m`);
   return true;
 }
 
