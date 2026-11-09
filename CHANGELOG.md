@@ -1,14 +1,12 @@
 # Changelog
 
-<<<<<<< HEAD
 ## [Unreleased]
 
 - Four new dynamic facade styles in the shared material catalogue: **Glass** (full-height curtain wall, used for towers of 12+ floors), **Townhouse** (narrow brick bays with shutters), **Loft** (large steel-framed windows over shops) and **Coastal** (white render, shutters and deep balconies). Auto mode uses Glass, Townhouse and Loft; Coastal is offered in the Style dock and QGIS Quick Style.
-=======
+
 ## [2.2.3] - 2026-11-07
 
 - Realistic topographic relief coloring, anti-aliased contour lines, quick presets, and basemap export fixes
->>>>>>> origin/main
 
 ## [2.2.2] - 2026-10-28
 
