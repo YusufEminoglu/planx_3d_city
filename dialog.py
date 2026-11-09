@@ -1001,7 +1001,7 @@ class PlanX3DCityDialog(QDialog):
         self.facade_combo = QComboBox()
         self.facade_combo.addItems([
             "",
-            "Apartment", "MixedUse", "Modern", "Office", "Heritage", "Brick", "Villa", "Industrial", "Civic",
+            "Apartment", "MixedUse", "Modern", "Office", "Heritage", "Brick", "Villa", "Industrial", "Civic", "Glass", "Townhouse", "Loft", "Coastal",
             "ApartmentTextureA", "ApartmentTextureB", "ApartmentTextureC",
             "ApartmentTextureD", "ApartmentTextureE", "ApartmentTextureF",
             "ModernTextureA", "ModernTextureB",

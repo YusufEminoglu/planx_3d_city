@@ -78,7 +78,9 @@ jobs:
   # The browser viewer: lint, type check, benchmark gate and visual
   # regression in headless Chromium (software rendering, deterministic).
   viewer-checks:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which Playwright 1.56 cannot
+    # install Chromium on.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

@@ -14,7 +14,7 @@ class UnifiedModeAndCatalogTests(unittest.TestCase):
         self.assertIn('"planx_massing": QVariant.String', style_src)
 
         for facade in (
-            "Apartment", "MixedUse", "Modern", "Office", "Heritage", "Brick", "Villa", "Industrial", "Civic",
+            "Apartment", "MixedUse", "Modern", "Office", "Heritage", "Brick", "Villa", "Industrial", "Civic", "Glass", "Townhouse", "Loft", "Coastal",
             "ApartmentTextureA", "ApartmentTextureB", "ApartmentTextureC", "ApartmentTextureD",
             "ApartmentTextureE", "ApartmentTextureF", "ModernTextureA", "ModernTextureB",
         ):
