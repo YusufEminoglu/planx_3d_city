@@ -2,15 +2,15 @@
 name=3D City Studio
 qgisMinimumVersion=3.28
 description=Turn QGIS layers into an interactive 3D city in your browser: massing typologies, facade and roof library, sun, shadow, wind and view studies, guided tours, CityJSON, 3D Tiles and glTF export.
-version=2.3.0
+version=2.3.1
 author=Geophilo
 email=yusuf.eminoglu@deu.edu.tr
 about=3D City Studio turns QGIS vector and raster layers into a Three.js city you can walk through, measure and present. Start with buildings alone, or add terrain, plan textures, aerial imagery, blocks, parcels, roads, trees and street furniture.
     Massing: podium and tower, stepped high-rise, courtyard block, pilotis and penthouse typologies, set globally, by zoning function or from QGIS styles. Materials: procedural and photographic facades from Anatolian brick to curtain wall, with regional roof presets. Analysis: interactive sun clock with shadows and daily sun hours, sky view factor, 360° viewsheds and pedestrian wind screening. Presentation: keyframed camera tours, 8K snapshots, MP4 video, and export to CityJSON, 3D Tiles, glTF/GLB or an offline HTML package. Selection syncs both ways between the browser and the QGIS canvas.
     The viewer runs on a local server at 127.0.0.1; your data stays on your computer. QGIS 3.28 to QGIS 4.
     Manual: https://geophilo.com/planx_3d_city/manual.html
-tracker=https://github.com/YusufEminoglu/planx_3d_city/issues
-repository=https://github.com/YusufEminoglu/planx_3d_city
+tracker=https://gitlab.com/geophilo1/planx_3d_city/-/work_items
+repository=https://gitlab.com/geophilo1/planx_3d_city
 category=Web
 homepage=https://geophilo.com/planx_3d_city/
 tags=planx,3d city,urban planning,three.js,geojson,geotiff,dem,raster texture,mobility,wind,narrative,keyframe,3d tiles,cityjson,sun hours,viewshed,zoning,webxr,massing,gltf,geophilo
@@ -22,6 +22,7 @@ hasProcessingProvider=no
 plugin_dependencies=
 license=MIT
 changelog=
+    2.3.1 - Source code and issue tracker links now point to the public GitLab repository (https://gitlab.com/geophilo1/planx_3d_city).
     2.3.0 - Four new dynamic facade styles: Glass (full-height curtain wall, used for towers of 12 or more floors), Townhouse (narrow brick bays with shutters), Loft (large steel-framed windows over shops) and Coastal (white render, shutters and deep balconies). Auto mode uses Glass, Townhouse and Loft; Coastal is offered in the Style dock and QGIS Quick Style.
     2.2.3 - Realistic topographic relief coloring (10 cartographic modes), screen-space anti-aliased contour lines, 8 quick-preset chips, QGIS XYZ basemap alignment fix, and HUD relief legend.
     2.2.2 - Help opens the online guide on geophilo.com instead of a copy bundled in the plugin package; the plugin no longer ships documentation HTML.
