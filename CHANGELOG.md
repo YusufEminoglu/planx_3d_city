@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [2.3.2] - 2026-12-03
 
 - Building hover tips, click details, double-click fly-to, viewshed point picking and the QGIS selection link work again: the module that wires them (`ui/picking.js`) was no longer loaded.
 - The CAM button no longer covers the Analysis dock button.
