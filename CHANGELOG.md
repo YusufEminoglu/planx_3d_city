@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Building hover tips, click details, double-click fly-to, viewshed point picking and the QGIS selection link work again: the module that wires them (`ui/picking.js`) was no longer loaded.
+- The CAM button no longer covers the Analysis dock button.
+
 ## [2.3.1] - 2026-11-13
 
 - Source code and issue tracker links (repository, tracker) now point to the public GitLab repository: https://gitlab.com/geophilo1/planx_3d_city

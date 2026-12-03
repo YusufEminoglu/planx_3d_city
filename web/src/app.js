@@ -38,6 +38,8 @@ import { stopRecording } from './ui/recording.js';
 import { applyView } from './ui/views.js';
 import { takeScreenshot } from './ui/exports.js';
 import { updateTraffic, hitPedestrian } from './layers/mobility.js';
+// Building hover, click details, double-click fly, viewshed pick and the QGIS selection link.
+import './ui/picking.js';
 
 let _pendingPixelRatio = null;
 

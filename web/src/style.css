@@ -669,7 +669,7 @@ ul {
 #recording-container {
     position: absolute;
     top: 0;
-    left: 250px;
+    left: 700px;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
